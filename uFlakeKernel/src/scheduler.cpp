@@ -8,6 +8,10 @@ static uflake_process_t *process_list = NULL;
 static uint32_t next_pid = 1;
 static SemaphoreHandle_t scheduler_mutex = NULL;
 
+// Global Event Callback State
+static process_event_callback_t global_event_callback = NULL;
+static void *global_event_user_data = NULL;
+
 uflake_result_t uflake_scheduler_init(void)
 {
     scheduler_mutex = xSemaphoreCreateMutex();
@@ -19,6 +23,82 @@ uflake_result_t uflake_scheduler_init(void)
 
     ESP_LOGI(TAG, "Scheduler initialized");
     return UFLAKE_OK;
+}
+
+// uflake_result_t uflake_scheduler_set_event_callback(process_event_callback_t callback, void *user_data)
+// {
+//     if (xSemaphoreTake(scheduler_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
+//     {
+//         return UFLAKE_ERROR_TIMEOUT;
+//     }
+//     global_event_callback = callback;
+//     global_event_user_data = user_data;
+//     xSemaphoreGive(scheduler_mutex);
+//     return UFLAKE_OK;
+// }
+
+uflake_result_t uflake_scheduler_set_event_callback(process_event_callback_t callback, void *user_data)
+{
+    // FIX: Ensure the mutex actually exists before taking it
+    if (scheduler_mutex == NULL)
+    {
+        ESP_LOGE(TAG, "Scheduler not initialized! Call uflake_scheduler_init() first.");
+        return UFLAKE_ERROR_INVALID_PARAM; // Or appropriate error enum
+    }
+
+    if (xSemaphoreTake(scheduler_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
+    {
+        return UFLAKE_ERROR_TIMEOUT;
+    }
+
+    global_event_callback = callback;
+    global_event_user_data = user_data;
+    xSemaphoreGive(scheduler_mutex);
+
+    return UFLAKE_OK;
+}
+
+// Internal helper to safely fire the event callback
+static void notify_process_event(uint32_t pid, const char *name, process_state_t state)
+{
+    if (global_event_callback)
+    {
+        global_event_callback(pid, name, state, global_event_user_data);
+    }
+}
+
+// Internal helper to cleanup and remove a process node from the linked list
+static void cleanup_process_node(uflake_process_t *target_process)
+{
+    if (!target_process)
+        return;
+
+    uflake_process_t *current = process_list;
+    uflake_process_t *prev = NULL;
+
+    while (current)
+    {
+        if (current == target_process)
+        {
+            if (prev)
+            {
+                prev->next = current->next;
+            }
+            else
+            {
+                process_list = current->next;
+            }
+            break;
+        }
+        prev = current;
+        current = current->next;
+    }
+
+    // Trigger terminated event callback before freeing block
+    notify_process_event(target_process->pid, target_process->name, PROCESS_STATE_TERMINATED);
+
+    ESP_LOGI(TAG, "Process %s (PID: %d) cleaned up and removed", target_process->name, (int)target_process->pid);
+    uflake_free(target_process);
 }
 
 // Wrapper data to pass both process and entry point
@@ -41,14 +121,31 @@ static void process_wrapper(void *args)
     // Free wrapper args now that we've extracted everything
     uflake_free(wrapper_args);
 
-    process->state = PROCESS_STATE_RUNNING;
+    if (xSemaphoreTake(scheduler_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+        process->state = PROCESS_STATE_RUNNING;
+        notify_process_event(process->pid, process->name, PROCESS_STATE_RUNNING);
+        xSemaphoreGive(scheduler_mutex);
+    }
 
     // Call the actual user entry point
     entry(user_args);
 
-    // Mark as terminated (no watchdog cleanup needed)
-    process->state = PROCESS_STATE_TERMINATED;
-    ESP_LOGI(TAG, "Process %s (PID: %d) terminated", process->name, (int)process->pid);
+    // === Cleanup and unlink on natural exit ===
+    if (xSemaphoreTake(scheduler_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+        process->state = PROCESS_STATE_TERMINATED;
+
+        // Remove process from the global linked list & fire termination callback
+        cleanup_process_node(process);
+
+        xSemaphoreGive(scheduler_mutex);
+    }
+    else
+    {
+        ESP_LOGE(TAG, "Failed to acquire scheduler mutex during exit cleanup for PID: %d", (int)process->pid);
+    }
+
     vTaskDelete(NULL);
 }
 
@@ -67,7 +164,6 @@ uflake_result_t uflake_process_create(const char *name, process_entry_t entry, v
         return UFLAKE_ERROR_MEMORY;
     }
 
-    // Initialize process
     process->pid = next_pid++;
     strncpy(process->name, name, sizeof(process->name) - 1);
     process->name[sizeof(process->name) - 1] = '\0';
@@ -76,7 +172,6 @@ uflake_result_t uflake_process_create(const char *name, process_entry_t entry, v
     process->stack_size = stack_size;
     process->cpu_time = 0;
 
-    // Create wrapper args to pass both process and entry point
     process_wrapper_args_t *wrapper_args = (process_wrapper_args_t *)uflake_malloc(sizeof(process_wrapper_args_t), UFLAKE_MEM_INTERNAL);
     if (!wrapper_args)
     {
@@ -92,7 +187,7 @@ uflake_result_t uflake_process_create(const char *name, process_entry_t entry, v
                                     name,
                                     stack_size,
                                     wrapper_args,
-                                    priority + 1, // FreeRTOS priorities start at 1
+                                    priority + 1,
                                     &process->task_handle);
     if (result != pdPASS)
     {
@@ -101,7 +196,6 @@ uflake_result_t uflake_process_create(const char *name, process_entry_t entry, v
         return UFLAKE_ERROR_MEMORY;
     }
 
-    // Add to process list
     process->next = process_list;
     process_list = process;
     process->state = PROCESS_STATE_READY;
@@ -117,10 +211,8 @@ uflake_result_t uflake_process_create(const char *name, process_entry_t entry, v
 
 void uflake_scheduler_tick(void)
 {
-    // Update process statistics with timeout to prevent deadlock
     if (xSemaphoreTake(scheduler_mutex, pdMS_TO_TICKS(10)) != pdTRUE)
     {
-        // Could not acquire mutex - skip this tick
         return;
     }
 
@@ -146,8 +238,6 @@ uflake_result_t uflake_process_terminate(uint32_t pid)
     }
 
     uflake_process_t *current = process_list;
-    uflake_process_t *prev = NULL;
-
     while (current)
     {
         if (current->pid == pid)
@@ -156,24 +246,15 @@ uflake_result_t uflake_process_terminate(uint32_t pid)
             if (current->task_handle)
             {
                 vTaskDelete(current->task_handle);
+                current->task_handle = NULL;
             }
 
-            // Remove from list
-            if (prev)
-            {
-                prev->next = current->next;
-            }
-            else
-            {
-                process_list = current->next;
-            }
-
-            uflake_free(current);
+            // Removes node, triggers termination callback, and frees memory
+            cleanup_process_node(current);
             xSemaphoreGive(scheduler_mutex);
             ESP_LOGI(TAG, "Terminated process PID: %d", (int)pid);
             return UFLAKE_OK;
         }
-        prev = current;
         current = current->next;
     }
 
@@ -194,7 +275,6 @@ uflake_result_t uflake_process_suspend(uint32_t pid)
     {
         if (current->pid == pid)
         {
-            // Safety check: don't suspend terminated processes
             if (current->state == PROCESS_STATE_TERMINATED)
             {
                 ESP_LOGW(TAG, "Cannot suspend terminated process PID: %d", (int)pid);
@@ -206,6 +286,10 @@ uflake_result_t uflake_process_suspend(uint32_t pid)
             {
                 vTaskSuspend(current->task_handle);
                 current->state = PROCESS_STATE_BLOCKED;
+
+                // Trigger pause/blocked state event callback
+                notify_process_event(current->pid, current->name, PROCESS_STATE_BLOCKED);
+
                 ESP_LOGI(TAG, "Suspended process %s (PID: %d)", current->name, (int)pid);
             }
             xSemaphoreGive(scheduler_mutex);
@@ -232,7 +316,6 @@ uflake_result_t uflake_process_resume(uint32_t pid)
     {
         if (current->pid == pid)
         {
-            // Safety check: don't resume terminated processes
             if (current->state == PROCESS_STATE_TERMINATED)
             {
                 ESP_LOGW(TAG, "Cannot resume terminated process PID: %d", (int)pid);
@@ -244,6 +327,10 @@ uflake_result_t uflake_process_resume(uint32_t pid)
             {
                 vTaskResume(current->task_handle);
                 current->state = PROCESS_STATE_READY;
+
+                // Trigger resume/ready event callback
+                notify_process_event(current->pid, current->name, PROCESS_STATE_READY);
+
                 ESP_LOGI(TAG, "Resumed process %s (PID: %d)", current->name, (int)pid);
             }
             xSemaphoreGive(scheduler_mutex);

@@ -1,0 +1,738 @@
+/* Blink Example
+
+   This example code is in the Public Domain (or CC0 licensed, at your option.)
+
+   Unless required by applicable law or agreed to in writing, this
+   software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+   CONDITIONS OF ANY KIND, either express or implied.
+*/
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "sdkconfig.h"
+#include "esp_timer.h"
+
+#include "st7789.h"
+
+#include "myI2C/myI2C.h"
+#include "input/input.h"
+
+#include "lvgl.h"
+
+static const char *TAG = "GUI_MAIN";
+
+#define H_RES 320
+#define V_RES 240
+
+/* Shared LVGL variables for independent operation and multiples tasks and screens */
+lv_display_t *disp = NULL;
+
+lv_indev_t *g_keypad_indev = NULL;
+lv_group_t *g_input_group = NULL;
+
+SemaphoreHandle_t g_lvgl_mutex = NULL;
+QueueHandle_t g_ui_queue = NULL;
+
+void draw_carousel_menu();
+
+// initialize the LCD panel and return the handle
+esp_lcd_panel_handle_t init_lcd_panel(void)
+{
+    esp_lcd_panel_handle_t panel_handle = init_lcd_st7789(NULL, NULL);
+    return panel_handle;
+}
+
+static void my_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    // Retrieve the panel handle we attached to the display later on
+    esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t)lv_display_get_user_data(disp);
+
+    int offsetx1 = area->x1;
+    int offsetx2 = area->x2;
+    int offsety1 = area->y1;
+    int offsety2 = area->y2;
+
+    // Copy the rendered image to the display hardware
+    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, px_map);
+
+    lv_display_flush_ready(disp);
+}
+
+void lv_input_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    InputKey key;
+    input_get_key_event(&key);
+
+    // Map the InputKey to LVGL input data
+    switch (key)
+    {
+    case InputKeyUp:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_PREV;
+        break;
+    case InputKeyDown:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_NEXT;
+        break;
+    case InputKeyLeft:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_PREV;
+        break;
+    case InputKeyRight:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_NEXT;
+        break;
+    case InputKeyOk:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_ENTER;
+        break;
+    case InputKeyBack:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_ESC;
+        break;
+    case InputKeyNone:
+    default:
+        data->state = LV_INDEV_STATE_RELEASED;
+        break;
+    };
+}
+
+static uint32_t my_tick_get_cb(void)
+{
+    return (esp_timer_get_time() / 1000);
+}
+
+static void lvgl_port_task(void *arg)
+{
+    while (1)
+    {
+        uint32_t time_till_next = 10;
+
+        // Acquire lock before calling LVGL engine
+        if (xSemaphoreTake(g_lvgl_mutex, portMAX_DELAY) == pdTRUE)
+        {
+            time_till_next = lv_timer_handler();
+            xSemaphoreGive(g_lvgl_mutex);
+        }
+
+        if (time_till_next < 5)
+            time_till_next = 5;
+        vTaskDelay(pdMS_TO_TICKS(time_till_next));
+    }
+}
+
+void lv(esp_lcd_panel_handle_t panel)
+{
+    g_lvgl_mutex = xSemaphoreCreateMutex(); // CREATE MUTEX FIRST
+
+    lv_init();
+    lv_tick_set_cb(my_tick_get_cb);
+
+    disp = lv_display_create(H_RES, V_RES);
+    lv_display_set_user_data(disp, panel);
+    lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565_SWAPPED);
+    // rotate the display 90 degrees clockwise
+    lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+
+    // Create an input device for LVGL
+    g_keypad_indev = lv_indev_create();
+    lv_indev_set_type(g_keypad_indev, LV_INDEV_TYPE_KEYPAD);
+    lv_indev_set_read_cb(g_keypad_indev, lv_input_read_cb);
+
+    size_t draw_buffer_sz = (H_RES * V_RES / 10) * sizeof(uint16_t); // RGB565 = 2 bytes/pixel
+    void *buf1 = heap_caps_malloc(draw_buffer_sz, MALLOC_CAP_DMA);
+    void *buf2 = heap_caps_malloc(draw_buffer_sz, MALLOC_CAP_DMA); // 2nd buffer for parallel rendering/flushing
+
+    // Assign buffers and render mode (Partial rendering is standard for small MCUs)
+    lv_display_set_buffers(disp, buf1, buf2, draw_buffer_sz, LV_DISPLAY_RENDER_MODE_PARTIAL);
+
+    // Attach the flush callback
+    lv_display_set_flush_cb(disp, my_flush_cb);
+
+    // create a new global group for keypad navigation
+    g_input_group = lv_group_create();
+
+    // Assign the keypad input device to the group for navigation
+    lv_indev_set_group(g_keypad_indev, g_input_group);
+}
+
+// Helper function to reset keypad focus whenever switching screens
+void gui_switch_screen(lv_obj_t *new_scr)
+{
+    // Clear previous screen controls from the group
+    if (g_input_group)
+        lv_group_remove_all_objs(g_input_group);
+
+    // Load the new active screen
+    lv_screen_load(new_scr);
+}
+
+static lv_obj_t *s_status_label = NULL;
+
+// Shared data state
+static volatile int s_math_result = 0;
+static volatile bool s_math_finished = false;
+
+static volatile bool math_task = false;
+// 1. Math Worker Task (Pure calculation, NO LVGL code!)
+static void math_worker_task(void *pvParameters)
+{
+    ESP_LOGI("APP", "Math task started...");
+
+    for (int i = 1; i <= 100; i++)
+    {
+        // FIX 1: Check if user pressed ESC to exit. If so, terminate immediately!
+        if (!math_task)
+        {
+            ESP_LOGI("APP", "Task received stop signal, exiting early.");
+            vTaskDelete(NULL);
+            return;
+        }
+
+        // Heavy processing/math step
+        vTaskDelay(pdMS_TO_TICKS(50)); // Yield CPU
+
+        // DIRECT LVGL UPDATE WITH MUTEX
+        if (xSemaphoreTake(g_lvgl_mutex, portMAX_DELAY) == pdTRUE)
+        {
+            // Safety check: Make sure widget still exists before updating
+            if (s_status_label && lv_obj_is_valid(s_status_label))
+            {
+                lv_label_set_text_fmt(s_status_label, "Progress: %d%%", i);
+            }
+            xSemaphoreGive(g_lvgl_mutex);
+        }
+    }
+
+    // Final completion update (only if app was not exited)
+    if (math_task && xSemaphoreTake(g_lvgl_mutex, portMAX_DELAY) == pdTRUE)
+    {
+        if (s_status_label && lv_obj_is_valid(s_status_label))
+        {
+            lv_label_set_text(s_status_label, "Done! Result: 100%");
+        }
+        xSemaphoreGive(g_lvgl_mutex);
+    }
+
+    math_task = false;
+    ESP_LOGI("APP", "Math task completed successfully.");
+    vTaskDelete(NULL); // Task terminates itself cleanly
+}
+
+static void start_btn_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    uint32_t key = lv_indev_get_key(lv_indev_active());
+
+    // START TASK: Mouse Click OR Keypad ENTER
+    if (code == LV_EVENT_CLICKED || (code == LV_EVENT_KEY && key == LV_KEY_ENTER))
+    {
+        if (!math_task)
+        {
+            math_task = true;
+            lv_label_set_text(s_status_label, "Starting...");
+            xTaskCreate(math_worker_task, "MathTask", 3072, NULL, 4, NULL);
+        }
+    }
+    // EXIT APP: Keypad ESC / Back key
+    else if (code == LV_EVENT_KEY && key == LV_KEY_ESC)
+    {
+        ESP_LOGI("APP", "Exiting Math App...");
+
+        // Signal background task to stop executing
+        math_task = false;
+        s_status_label = NULL;
+
+        // Return to main menu carousel
+        draw_carousel_menu();
+    }
+}
+// ---------------------------------------------------------
+// 3. UI Builder (No LVGL Timers Used!)
+// ---------------------------------------------------------
+void build_math_app_ui(void)
+{
+    math_task = false;
+
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_clean(scr);
+
+    // Reset keypad group for the new screen
+    lv_group_remove_all_objs(g_input_group);
+
+    // Create App UI
+    lv_obj_t *btn = lv_button_create(scr);
+    lv_obj_set_size(btn, 220, 100);
+    lv_obj_center(btn);
+
+    // Attach the exit key handler
+    lv_obj_add_event_cb(btn, start_btn_event_cb, LV_EVENT_KEY, NULL);
+
+    s_status_label = lv_label_create(btn);
+    lv_label_set_text(s_status_label, "Press Start");
+    lv_obj_center(s_status_label);
+
+    // Give focus to the app screen
+    lv_group_add_obj(g_input_group, btn);
+    lv_group_focus_obj(btn);
+}
+
+static volatile bool blink_task = false;
+static void blink_app_event_cb(lv_event_t *e)
+{
+    // exit back to menu when Back/ESC is pressed
+    lv_event_code_t code = lv_event_get_code(e);
+    uint32_t key = lv_indev_get_key(lv_indev_active());
+
+    if (code == LV_EVENT_KEY && key == LV_KEY_ESC)
+    {
+        ESP_LOGI(TAG, "Exiting blink LED App...");
+
+        blink_task = false; // signal the task to exit
+
+        // Return to main menu
+        draw_carousel_menu();
+    }
+}
+
+void blink_led_with_gui(void *pvParameters)
+{
+    // A. SETUP UI (Must take mutex)
+    if (xSemaphoreTake(g_lvgl_mutex, portMAX_DELAY) == pdTRUE)
+    {
+        lv_obj_t *scr = lv_screen_active();
+        lv_obj_clean(scr);
+        lv_group_remove_all_objs(g_input_group);
+
+        lv_obj_t *btn = lv_button_create(scr);
+        lv_obj_set_size(btn, 220, 100);
+        lv_obj_center(btn);
+        lv_obj_add_event_cb(btn, blink_app_event_cb, LV_EVENT_KEY, NULL);
+
+        lv_obj_t *label = lv_label_create(btn);
+        lv_label_set_text(label, "LED Blinking...\nPress BACK to exit");
+        lv_obj_center(label);
+
+        lv_group_add_obj(g_input_group, btn);
+        lv_group_focus_obj(btn);
+
+        xSemaphoreGive(g_lvgl_mutex);
+    }
+
+    blink_task = true; // signal the task to run
+
+    // B. SETUP HARDWARE
+    gpio_reset_pin(GPIO_NUM_2); // GPIO2 is the onboard LED on ESP32-S3-DevKitC-1
+    gpio_set_direction(GPIO_NUM_2, GPIO_MODE_OUTPUT);
+    bool led_state = false;
+
+    // C. APP EXECUTION LOOP
+    while (blink_task)
+    {
+        led_state = !led_state;
+        gpio_set_level(GPIO_NUM_2, led_state); // Blink LED
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+
+    // D. CLEANUP ON EXIT
+    gpio_set_level(GPIO_NUM_2, 0); // Turn OFF LED when app exits
+
+    ESP_LOGI("APP", "Blink task deleted safely.");
+    vTaskDelete(NULL); // Task terminates itself clean
+}
+
+void app_serial_counter_task(void *pvParameters)
+{
+    uint8_t count = 0;
+    ESP_LOGI(TAG, "[App 1] Serial Counter App Started!");
+
+    while (1)
+    {
+        ESP_LOGI(TAG, "[App 1 Log] Count: %d", count++);
+        vTaskDelay(pdMS_TO_TICKS(100));
+
+        if (count >= 255)
+        {
+            // exit the task after reaching 255
+            ESP_LOGI(TAG, "[App 1] Exiting Serial Counter App...");
+            vTaskDelete(NULL);
+        }
+    }
+}
+
+static lv_obj_t *s_gui_count_label = NULL;
+static lv_timer_t *s_app_timer = NULL;
+static uint8_t s_app_count = 0;
+
+static void app_timer_cb(lv_timer_t *timer)
+{
+    // No Mutex needed! This is safely called by lv_timer_handler()
+    s_app_count++;
+
+    if (s_gui_count_label)
+    {
+        lv_label_set_text_fmt(s_gui_count_label, "Count: %d", s_app_count);
+    }
+}
+
+static void gui_app_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    uint32_t key = lv_indev_get_key(lv_indev_active());
+
+    // Exit back to menu when Back/ESC is pressed
+    if (code == LV_EVENT_KEY && key == LV_KEY_ESC)
+    {
+        ESP_LOGI(TAG, "Exiting GUI App...");
+
+        // STOP THE LOOP: Delete the timer so it stops ticking
+        if (s_app_timer)
+        {
+            lv_timer_delete(s_app_timer);
+            s_app_timer = NULL;
+        }
+
+        // Return to main menu
+        draw_carousel_menu();
+    }
+}
+
+// ---------------------------------------------------------
+// 3. App Launcher (Called directly from your menu)
+// ---------------------------------------------------------
+void launch_gui_counter_app(void)
+{
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_clean(scr);
+
+    // Reset keypad group for the new screen
+    lv_group_remove_all_objs(g_input_group);
+
+    // Create App UI
+    lv_obj_t *btn = lv_button_create(scr);
+    lv_obj_set_size(btn, 220, 100);
+    lv_obj_center(btn);
+
+    // Attach the exit key handler
+    lv_obj_add_event_cb(btn, gui_app_event_cb, LV_EVENT_KEY, NULL);
+
+    s_gui_count_label = lv_label_create(btn);
+    s_app_count = 0; // Reset count on launch
+    lv_label_set_text(s_gui_count_label, "Count: 0");
+    lv_obj_center(s_gui_count_label);
+
+    // Give focus to the app screen
+    lv_group_add_obj(g_input_group, btn);
+    lv_group_focus_obj(btn);
+
+    // START THE LOOP: Tell LVGL to call app_timer_cb every 500ms
+    s_app_timer = lv_timer_create(app_timer_cb, 500, NULL);
+}
+
+typedef struct
+{
+    const char *name;
+    const char *icon;
+} SettingsItem;
+
+static const SettingsItem settings_items[] = {
+    {"Display", LV_SYMBOL_SETTINGS},
+    {"Sound", LV_SYMBOL_VOLUME_MAX},
+    {"Network", LV_SYMBOL_WIFI},
+    {"System", LV_SYMBOL_SD_CARD},
+};
+
+// Event callback for item interaction
+static void settings_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    // lv_obj_t *btn = lv_event_get_target(e);
+    const char *name = (const char *)lv_event_get_user_data(e);
+
+    if (code == LV_EVENT_CLICKED)
+    {
+        ESP_LOGI(TAG, "Clicked setting: %s", name);
+    }
+
+    // exit the settings screen when Back/ESC is pressed
+    if (code == LV_EVENT_KEY && lv_indev_get_key(lv_indev_active()) == LV_KEY_ESC)
+    {
+        ESP_LOGI(TAG, "Exiting Settings Screen...");
+        draw_carousel_menu();
+    }
+}
+
+void settings_screen(void)
+{
+    lv_obj_t *scr = lv_screen_active();
+
+    lv_obj_clean(scr);
+
+    // 1. Prepare Navigation Group
+    if (g_input_group)
+    {
+        lv_group_remove_all_objs(g_input_group);
+        lv_group_set_wrap(g_input_group, true);
+    }
+
+    // 2. Header Bar
+    lv_obj_t *header = lv_obj_create(scr);
+    lv_obj_set_size(header, 320, 35);
+    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_radius(header, 0, 0);
+    lv_obj_set_style_bg_color(header, lv_color_hex(0x1E1E1E), 0);
+    lv_obj_set_style_border_width(header, 0, 0);
+
+    lv_obj_t *header_title = lv_label_create(header);
+    lv_label_set_text(header_title, "Settings");
+    lv_obj_set_style_text_color(header_title, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_center(header_title);
+
+    // 3. Settings List Area
+    lv_obj_t *list = lv_list_create(scr);
+    lv_obj_set_size(list, 320, 205);
+    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_radius(list, 0, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+
+    size_t item_count = sizeof(settings_items) / sizeof(settings_items[0]);
+    lv_obj_t *first_button = NULL;
+
+    // 4. Populate Settings Buttons
+    for (size_t i = 0; i < item_count; i++)
+    {
+        // LVGL 9 function: lv_list_add_button
+        lv_obj_t *btn = lv_list_add_button(list, settings_items[i].icon, settings_items[i].name);
+
+        // Styling outline for active keypad focus
+        lv_obj_set_style_outline_width(btn, 2, LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_color(btn, lv_color_hex(0x82A2FF), LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_pad(btn, -2, LV_STATE_FOCUSED);
+
+        // Attach event listener
+        lv_obj_add_event_cb(btn, settings_event_cb, LV_EVENT_ALL, (void *)settings_items[i].name);
+
+        // Add to keypad navigation group
+        if (g_input_group)
+        {
+            lv_group_add_obj(g_input_group, btn);
+        }
+
+        if (i == 0)
+        {
+            first_button = btn;
+        }
+    }
+
+    // 5. Focus the First Option
+    if (g_input_group && first_button)
+    {
+        lv_group_focus_obj(first_button);
+    }
+}
+
+// Menu items matching the image icons
+typedef struct
+{
+    const char *name;
+    const char *icon;
+} MenuItem;
+
+static const MenuItem menu_items[] = {
+    {"UART COUNT", LV_SYMBOL_FILE},  // Left card
+    {"GUI COUNTER", LV_SYMBOL_FILE}, // Center card
+    {"LEDS", LV_SYMBOL_FILE},        // Right card
+    {"TEST 1", LV_SYMBOL_FILE},
+    {"SETTINGS", LV_SYMBOL_SETTINGS} // Right card
+};
+
+static lv_obj_t *s_bottom_label = NULL;
+
+// Event callback triggered when scrolling or key navigation focuses a card
+static void card_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *btn = lv_event_get_target(e);
+    const char *title = (const char *)lv_event_get_user_data(e);
+
+    if (code == LV_EVENT_CLICKED)
+    {
+        ESP_LOGI(TAG, "Clicked card: %s", title);
+
+        // Example routing based on card title
+        if (strcmp(title, "UART COUNT") == 0)
+        {
+            ESP_LOGI(TAG, "Launching Serial Counter App...");
+            xTaskCreate(app_serial_counter_task, "Serial", 4096, NULL, 4, NULL);
+        }
+        else if (strcmp(title, "GUI COUNTER") == 0)
+        {
+            ESP_LOGI(TAG, "Launching GUI Counter App...");
+            launch_gui_counter_app();
+        }
+        else if (strcmp(title, "SETTINGS") == 0)
+        {
+            settings_screen();
+        }
+        else if (strcmp(title, "LEDS") == 0)
+        {
+            xTaskCreate(blink_led_with_gui, "Blink LED", 4096, NULL, 4, NULL);
+        }
+        else if (strcmp(title, "TEST 1") == 0)
+        {
+            build_math_app_ui();
+        }
+    }
+    if (code == LV_EVENT_FOCUSED)
+    {
+        // 1. Update bottom title text
+        if (s_bottom_label && title)
+        {
+            lv_label_set_text(s_bottom_label, title);
+        }
+        // 2. Smoothly scroll carousel to center this card
+        lv_obj_scroll_to_view(btn, LV_ANIM_ON);
+    }
+    else if (code == LV_EVENT_DEFOCUSED)
+    {
+        // Optionally handle defocus event if needed
+    }
+}
+
+void draw_carousel_menu()
+{
+    lv_obj_t *scr = lv_screen_active();
+
+    lv_obj_clean(scr);
+
+    // Set screen background to dark grey
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x1E1E1E), 0);
+
+    // ---------------------------------------------------------
+    // 1. Top Light Grey Viewport Container
+    // ---------------------------------------------------------
+    lv_obj_t *top_bg = lv_obj_create(scr);
+    lv_obj_set_size(top_bg, 320, 180);
+    lv_obj_align(top_bg, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_color(top_bg, lv_color_hex(0xD5D5D5), 0); // Light grey
+    lv_obj_set_style_border_width(top_bg, 0, 0);
+    lv_obj_set_style_radius(top_bg, 0, 0);
+    lv_obj_set_style_pad_all(top_bg, 0, 0);
+
+    // ---------------------------------------------------------
+    // 2. Horizontal Scrollable Carousel Panel
+    // ---------------------------------------------------------
+    lv_obj_t *panel = lv_obj_create(top_bg);
+    lv_obj_set_size(panel, 320, 180);
+    lv_obj_center(panel);
+
+    // Layout and snapping setup
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scroll_snap_x(panel, LV_SCROLL_SNAP_CENTER);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_SCROLL_ONE); // Snap one card at a time
+    // Hide scrollbars
+
+    // Transparent panel background
+    lv_obj_set_style_bg_opa(panel, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+
+    // Side padding allows first and last cards to sit in exact screen center:
+    // (Screen width [320] - Card width [100]) / 2 = 110px
+    lv_obj_set_style_pad_left(panel, 110, 0);
+    lv_obj_set_style_pad_right(panel, 110, 0);
+    lv_obj_set_style_pad_column(panel, 12, 0); // Distance between cards
+
+    // ---------------------------------------------------------
+    // 3. Bottom Title Bar
+    // ---------------------------------------------------------
+    lv_obj_t *bottom_bar = lv_obj_create(scr);
+    lv_obj_set_size(bottom_bar, 320, 60);
+    lv_obj_align(bottom_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(bottom_bar, lv_color_hex(0x2A2A2A), 0);
+    lv_obj_set_style_border_width(bottom_bar, 0, 0);
+    lv_obj_set_style_radius(bottom_bar, 0, 0);
+
+    s_bottom_label = lv_label_create(bottom_bar);
+    lv_label_set_text(s_bottom_label, menu_items[0].name);
+    lv_obj_set_style_text_color(s_bottom_label, lv_color_hex(0xFFFFFF), 0);
+
+    // make font big and bold
+    lv_obj_set_style_text_font(s_bottom_label, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_letter_space(s_bottom_label, 2, 0);
+    lv_obj_set_style_text_line_space(s_bottom_label, 2, 0);
+    lv_obj_set_style_text_align(s_bottom_label, LV_TEXT_ALIGN_CENTER, 0);
+
+    lv_obj_center(s_bottom_label);
+
+    // ---------------------------------------------------------
+    // 4. Create Card Buttons
+    // ---------------------------------------------------------
+    uint32_t item_count = sizeof(menu_items) / sizeof(menu_items[0]);
+    lv_obj_t *first_card = NULL;
+
+    for (uint32_t i = 0; i < item_count; i++)
+    {
+        lv_obj_t *btn = lv_button_create(panel);
+        lv_obj_set_size(btn, 100, 80);
+
+        // Base Styling (Unfocused)
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0x2A2A2A), 0);
+        lv_obj_set_style_radius(btn, 14, 0);
+        lv_obj_set_style_border_width(btn, 0, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+
+        // Focused State Styling (Light Blue border matching photo)
+        lv_obj_set_style_outline_width(btn, 3, LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_color(btn, lv_color_hex(0x82A2FF), LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_pad(btn, 2, LV_STATE_FOCUSED);
+
+        // Card Icon
+        lv_obj_t *icon = lv_label_create(btn);
+        lv_label_set_text(icon, menu_items[i].icon);
+        lv_obj_set_style_text_color(icon, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, 0);
+        lv_obj_center(icon);
+
+        // Focus & Click Events
+        lv_obj_add_event_cb(btn, card_event_cb, LV_EVENT_ALL, (void *)menu_items[i].name);
+
+        // Register card with input group
+        if (g_input_group)
+        {
+            lv_group_add_obj(g_input_group, btn);
+        }
+
+        if (i == 0)
+        {
+            first_card = btn;
+        }
+    }
+
+    // Refresh layout snap & focus starting card
+    lv_obj_update_snap(panel, LV_ANIM_OFF);
+    if (g_input_group && first_card)
+    {
+        lv_group_focus_obj(first_card);
+    }
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Starting GUI application...");
+
+    // i2c initialization
+    my_i2c_init();
+
+    // input initialization
+    input_init();
+
+    lv(init_lcd_panel());
+
+    draw_carousel_menu();
+
+    xTaskCreate(lvgl_port_task, "LVGL Task", 8192, NULL, 5, NULL);
+}

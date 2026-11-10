@@ -1,19 +1,18 @@
 idf_component_register(
     SRCS 
         "kernel.cpp"
-        "src/memory_manager.cpp"
+        "src/logger.cpp"
         "src/scheduler.cpp"
         "src/panic_handler.cpp"
-        "src/logger.cpp"
-        "src/synchronization.cpp"
         "src/crypto_engine.cpp"
-        "src/buffer_manager.cpp"
         "src/timer_manager.cpp"
         "src/message_queue.cpp"
-        "src/watchdog_manager.cpp"
         "src/event_manager.cpp"
+        "src/memory_manager.cpp"
+        "src/buffer_manager.cpp"
+        "src/synchronization.cpp"
+        "src/watchdog_manager.cpp"
         "src/resource_manager.cpp"
-        "src/hw_auth.cpp"
     
     INCLUDE_DIRS 
         "."
@@ -36,7 +35,7 @@ idf_component_register(
         efuse
         bootloader_support
         esp_partition
-        espressif__esp_secure_cert_mgr
+        # espressif__esp_secure_cert_mgr
         nvs_flash
         
         

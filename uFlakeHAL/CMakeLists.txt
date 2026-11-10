@@ -1,13 +1,13 @@
 idf_component_register(
     SRCS 
-        "uHal.cpp"
-        "src/uGPIO.cpp"
-        "src/uI2c.cpp"
-        "src/uSPI.cpp"
-        "src/uNVS.cpp" 
-        "src/uUART.cpp"
-        "src/uGPIO.cpp"
-        "src/uADC.cpp"
+        "uHal.c"
+        "src/uGPIO.c"
+        "src/uI2c.c"
+        "src/uSPI.c"
+        "src/uNVS.c" 
+        "src/uUART.c"
+        "src/uGPIO.c"
+        "src/uADC.c"
     
     INCLUDE_DIRS 
         "."
@@ -24,6 +24,7 @@ idf_component_register(
         driver esp_adc
 
         uFlakeKernel
+        uFlakeHAL
 
 )
 

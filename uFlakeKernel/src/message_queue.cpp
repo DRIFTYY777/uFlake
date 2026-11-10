@@ -1,11 +1,16 @@
+
 #include "message_queue.h"
 #include "memory_manager.h"
 #include "esp_log.h"
+#include <string.h>
 
 static const char *TAG = "MSG_QUEUE";
+
 static uflake_msgqueue_t *queue_list = NULL;
 static SemaphoreHandle_t msgqueue_mutex = NULL;
-static uint32_t next_message_id = 1;
+
+// Use a volatile atomic counter safe for both tasks and ISRs
+static volatile uint32_t next_message_id = 1;
 
 uflake_result_t uflake_messagequeue_init(void)
 {
@@ -58,7 +63,6 @@ uflake_result_t uflake_msgqueue_create(const char *name, uint32_t max_messages,
     strncpy(new_queue->name, name, sizeof(new_queue->name) - 1);
     new_queue->name[sizeof(new_queue->name) - 1] = '\0';
     new_queue->max_messages = max_messages;
-    new_queue->message_count = 0;
     new_queue->is_public = is_public;
 
     uflake_process_t *current_process = uflake_process_get_current();
@@ -84,36 +88,27 @@ uflake_result_t uflake_msgqueue_send(uflake_msgqueue_t *queue, const uflake_mess
 
     uflake_message_t msg_copy = *message;
 
+    // Atomically fetch and increment the message ID (safe for tasks & ISRs)
+    msg_copy.message_id = __atomic_fetch_add(&next_message_id, 1, __ATOMIC_RELAXED);
+
     if (uflake_kernel_is_in_isr())
     {
-        msg_copy.message_id = next_message_id++;
         msg_copy.timestamp = xTaskGetTickCountFromISR();
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
         if (xQueueSendFromISR(queue->queue_handle, &msg_copy, &xHigherPriorityTaskWoken) == pdTRUE)
         {
-            //  Atomic increment (single instruction on ESP32)
-            queue->message_count++;
             portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
             return UFLAKE_OK;
         }
         return UFLAKE_ERROR_TIMEOUT;
     }
 
-    // Protect message ID and count together
-    xSemaphoreTake(msgqueue_mutex, portMAX_DELAY);
-    msg_copy.message_id = next_message_id++;
     msg_copy.timestamp = uflake_kernel_get_tick_count();
-    xSemaphoreGive(msgqueue_mutex);
-
     TickType_t timeout_ticks = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
 
     if (xQueueSend(queue->queue_handle, &msg_copy, timeout_ticks) == pdTRUE)
     {
-        xSemaphoreTake(msgqueue_mutex, portMAX_DELAY);
-        queue->message_count++;
-        xSemaphoreGive(msgqueue_mutex);
-
         ESP_LOGD(TAG, "Message sent to queue '%s', ID: %d", queue->name, (int)msg_copy.message_id);
         return UFLAKE_OK;
     }
@@ -130,7 +125,6 @@ uflake_result_t uflake_msgqueue_receive_from_isr(uflake_msgqueue_t *queue, uflak
 
     if (xQueueReceiveFromISR(queue->queue_handle, message, &xHigherPriorityTaskWoken) == pdTRUE)
     {
-        queue->message_count--; // Atomic decrement
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
         return UFLAKE_OK;
     }
@@ -153,13 +147,6 @@ uflake_result_t uflake_msgqueue_receive(uflake_msgqueue_t *queue, uflake_message
 
     if (xQueueReceive(queue->queue_handle, message, timeout_ticks) == pdTRUE)
     {
-        xSemaphoreTake(msgqueue_mutex, portMAX_DELAY);
-        if (queue->message_count > 0)
-        {
-            queue->message_count--;
-        }
-        xSemaphoreGive(msgqueue_mutex);
-
         ESP_LOGD(TAG, "Message received from queue '%s', ID: %d", queue->name, (int)message->message_id);
         return UFLAKE_OK;
     }
@@ -176,11 +163,19 @@ uflake_result_t uflake_msgqueue_broadcast(const uflake_message_t *message)
 
     uflake_message_t broadcast_msg = *message;
     broadcast_msg.type = MSG_TYPE_BROADCAST;
-    broadcast_msg.message_id = next_message_id++;
+    broadcast_msg.message_id = __atomic_fetch_add(&next_message_id, 1, __ATOMIC_RELAXED);
     broadcast_msg.timestamp = uflake_kernel_get_tick_count();
 
-    // Send to all public queues (simplified implementation)
-    // In a real implementation, you'd maintain a proper list of queues
+    // Send to all public queues
+    uflake_msgqueue_t *current = queue_list;
+    while (current)
+    {
+        if (current->is_public)
+        {
+            xQueueSend(current->queue_handle, &broadcast_msg, 0); // Non-blocking send for broadcast
+        }
+        current = current->next;
+    }
 
     xSemaphoreGive(msgqueue_mutex);
     ESP_LOGI(TAG, "Broadcast message sent, ID: %d", (int)broadcast_msg.message_id);
@@ -261,7 +256,6 @@ void uflake_messagequeue_process(void)
     static uint32_t last_cleanup_tick = 0;
     uint32_t current_tick = xTaskGetTickCount();
 
-    // Perform cleanup every 5 seconds
     if ((current_tick - last_cleanup_tick) < pdMS_TO_TICKS(5000))
     {
         return;
@@ -269,7 +263,6 @@ void uflake_messagequeue_process(void)
 
     last_cleanup_tick = current_tick;
 
-    // Use timeout to prevent deadlock
     if (xSemaphoreTake(msgqueue_mutex, pdMS_TO_TICKS(10)) != pdTRUE)
         return;
 
@@ -281,28 +274,19 @@ void uflake_messagequeue_process(void)
     while (current)
     {
         total_queues++;
-        total_messages += current->message_count;
+        UBaseType_t actual_count = uxQueueMessagesWaiting(current->queue_handle);
+        total_messages += actual_count;
 
-        // Check if queue is empty
-        if (current->message_count == 0)
+        if (actual_count == 0)
         {
             empty_queues++;
         }
 
         // Check if queue is nearly full (>90% capacity)
-        if (current->message_count > (current->max_messages * 9 / 10))
+        if (actual_count > (current->max_messages * 9 / 10))
         {
             ESP_LOGW(TAG, "Queue '%s' is nearly full: %d/%d messages",
-                     current->name, (int)current->message_count, (int)current->max_messages);
-        }
-
-        // Sync message count with actual queue state
-        UBaseType_t actual_count = uxQueueMessagesWaiting(current->queue_handle);
-        if (actual_count != current->message_count)
-        {
-            ESP_LOGW(TAG, "Queue '%s' count mismatch - correcting from %d to %d",
-                     current->name, (int)current->message_count, (int)actual_count);
-            current->message_count = actual_count;
+                     current->name, (int)actual_count, (int)current->max_messages);
         }
 
         current = current->next;
@@ -310,7 +294,6 @@ void uflake_messagequeue_process(void)
 
     xSemaphoreGive(msgqueue_mutex);
 
-    // Log statistics periodically
     ESP_LOGD(TAG, "Message Queue Stats: %d queues, %d total messages, %d empty",
              (int)total_queues, (int)total_messages, (int)empty_queues);
 }

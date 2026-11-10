@@ -31,6 +31,15 @@ extern "C"
     // Process entry point function
     typedef void (*process_entry_t)(void *args);
 
+    /**
+     * @brief Process event callback function type
+     * @param pid Process ID
+     * @param name Process name
+     * @param new_state The new state the process has transitioned into
+     * @param user_data User-defined pointer passed during registration
+     */
+    typedef void (*process_event_callback_t)(uint32_t pid, const char *name, process_state_t new_state, void *user_data);
+
     // Process control block
     struct uflake_process_t
     {
@@ -47,10 +56,18 @@ extern "C"
 
     // Scheduler functions
     uflake_result_t uflake_scheduler_init(void);
- 
+
+    /**
+     * @brief Register a global callback for process state/lifecycle events
+     * @param callback Function pointer to handle events
+     * @param user_data Optional user context pointer
+     * @return UFLAKE_OK on success
+     */
+    uflake_result_t uflake_scheduler_set_event_callback(process_event_callback_t callback, void *user_data);
+
     uflake_result_t uflake_process_create(const char *name, process_entry_t entry, void *args,
                                           size_t stack_size, process_priority_t priority, uint32_t *pid);
-                                          
+
     uflake_result_t uflake_process_terminate(uint32_t pid);
     uflake_result_t uflake_process_suspend(uint32_t pid);
     uflake_result_t uflake_process_resume(uint32_t pid);
@@ -59,30 +76,6 @@ extern "C"
 
     /**
      * @brief Yields CPU to other tasks and automatically feeds watchdog
-     *
-     * This function yields the CPU, allowing other tasks to run, and automatically
-     * feeds the watchdog timer. You can create tasks with simple while(1) loops
-     * without worrying about watchdog management - the kernel handles it automatically.
-     *
-     * @note Even without calling this function, your task won't crash due to watchdog
-     *       because the kernel has automatic watchdog feeding via tick hooks.
-     *       However, calling yield periodically is recommended for responsive multitasking.
-     *
-     * @param delay_ms Delay in milliseconds (0 = just yield without delay)
-     *
-     * @example
-     * ```c
-     * void my_task(void *arg) {
-     *     while(1) {
-     *         // Do your work here
-     *         printf("Task running\\n");
-     *
-     *         // Optional yield - gives CPU to other tasks
-     *         // If you forget this, the system won't crash, just less responsive
-     *         uflake_process_yield(100);
-     *     }
-     * }
-     * ```
      */
     void uflake_process_yield(uint32_t delay_ms);
 

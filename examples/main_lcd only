@@ -1,0 +1,176 @@
+/* Blink Example
+
+   This example code is in the Public Domain (or CC0 licensed, at your option.)
+
+   Unless required by applicable law or agreed to in writing, this
+   software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+   CONDITIONS OF ANY KIND, either express or implied.
+*/
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "sdkconfig.h"
+
+#include "st7789.h"
+
+#include "myI2C/myI2C.h"
+#include "input/input.h"
+
+#include "lvgl.h"
+
+static const char *TAG = "GUI_MAIN";
+
+#define LCD_H_RES 240
+#define LCD_V_RES 320
+
+#define FONT_W 5
+#define FONT_H 7
+#define FONT_SCALE 4
+
+typedef struct
+{
+    char ch;
+    uint8_t rows[FONT_H];
+} glyph5x7_t;
+
+static const glyph5x7_t s_glyphs[] = {
+    {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
+    {'2', {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}},
+    {'3', {0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E}},
+    {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
+    {'H', {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+    {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}},
+    {'O', {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+    {'P', {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}},
+    {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
+};
+
+static const glyph5x7_t *find_glyph(char ch)
+{
+    for (size_t i = 0; i < sizeof(s_glyphs) / sizeof(s_glyphs[0]); ++i)
+    {
+        if (s_glyphs[i].ch == ch)
+        {
+            return &s_glyphs[i];
+        }
+    }
+
+    return &s_glyphs[0];
+}
+
+static void fill_screen(esp_lcd_panel_handle_t panel, uint16_t color)
+{
+    uint16_t line[TEMBED_LCD_H_RES];
+
+    for (int x = 0; x < TEMBED_LCD_H_RES; ++x)
+    {
+        line[x] = color;
+    }
+
+    for (int y = 0; y < TEMBED_LCD_V_RES; ++y)
+    {
+        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y, TEMBED_LCD_H_RES, y + 1, line));
+    }
+}
+
+static void draw_glyph(esp_lcd_panel_handle_t panel, int x, int y, char ch, uint16_t fg, uint16_t bg)
+{
+    const glyph5x7_t *glyph = find_glyph(ch);
+    const int pixel_w = FONT_W * FONT_SCALE;
+    const int pixel_h = FONT_H * FONT_SCALE;
+    uint16_t pixels[pixel_w * pixel_h];
+
+    for (int i = 0; i < pixel_w * pixel_h; ++i)
+    {
+        pixels[i] = bg;
+    }
+
+    for (int row = 0; row < FONT_H; ++row)
+    {
+        for (int col = 0; col < FONT_W; ++col)
+        {
+            if (glyph->rows[row] & (1U << (FONT_W - 1 - col)))
+            {
+                for (int dy = 0; dy < FONT_SCALE; ++dy)
+                {
+                    for (int dx = 0; dx < FONT_SCALE; ++dx)
+                    {
+                        const int px = col * FONT_SCALE + dx;
+                        const int py = row * FONT_SCALE + dy;
+                        pixels[py * pixel_w + px] = fg;
+                    }
+                }
+            }
+        }
+    }
+
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, x, y, x + pixel_w, y + pixel_h, pixels));
+}
+
+static void draw_text(esp_lcd_panel_handle_t panel, int x, int y, const char *text, uint16_t fg, uint16_t bg)
+{
+    const int advance = FONT_W * FONT_SCALE + FONT_SCALE;
+
+    for (int i = 0; text[i] != '\0'; ++i)
+    {
+        draw_glyph(panel, x, y, text[i], fg, bg);
+        x += advance;
+    }
+}
+
+// create a drawing callback function to be called when the color transfer is done
+void color_transfer_done_callback(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
+{
+    ESP_LOGI(TAG, "Color transfer done callback called");
+}
+
+// initialize the LCD panel and return the handle
+esp_lcd_panel_handle_t init_lcd_panel(void)
+{
+    esp_lcd_panel_handle_t panel_handle = tembed_init_lcd_st7789(NULL, NULL);
+    return panel_handle;
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Starting GUI application...");
+
+    // i2c initialization
+    my_i2c_init();
+
+    // input initialization
+    input_init();
+
+    // Initialize GPIO for LED control
+    gpio_reset_pin(GPIO_NUM_3);
+    gpio_set_direction(GPIO_NUM_3, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_3, 1);
+
+    esp_lcd_panel_handle_t panel = init_lcd_panel();
+
+    const uint16_t background = 0x0018;
+    const uint16_t foreground = 0xFFFF;
+    const uint16_t accent = 0x07FF;
+
+    fill_screen(panel, background);
+    draw_text(panel, 68, 96, "HELLO", foreground, background);
+    draw_text(panel, 36, 160, "ESP32-S3", accent, background);
+
+    ESP_LOGI(TAG, "Display initialized and message rendered");
+
+    // read input events in a loop
+    InputKey key;
+
+    while (1)
+    {
+        // read input events
+        InputType event = input_get_key_event(&key);
+        if (event != InputTypeNone)
+        {
+            ESP_LOGI(TAG, "Input event: %d, key: %d", event, key);
+        }
+    }
+}

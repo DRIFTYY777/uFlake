@@ -6,7 +6,6 @@ static const char *TAG = "TIMER_MGR";
 static uint32_t next_timer_id = 1;
 static SemaphoreHandle_t timer_mutex = NULL;
 
-// Add proper timer structure with next pointer
 typedef struct timer_node
 {
     uflake_timer_t timer;
@@ -115,7 +114,6 @@ uflake_result_t uflake_timer_delete(uint32_t timer_id)
     {
         if (current->timer.timer_id == timer_id)
         {
-            // Remove from linked list
             if (prev)
             {
                 prev->next = current->next;
@@ -143,30 +141,35 @@ void uflake_timer_process(void)
     if (!timer_mutex)
         return;
 
-    // Use timeout to prevent deadlock
     if (xSemaphoreTake(timer_mutex, pdMS_TO_TICKS(10)) != pdTRUE)
         return;
 
-    uint32_t current_time = xTaskGetTickCount();
+    TickType_t current_time = xTaskGetTickCount();
     timer_node_t *node = timer_list_head;
 
     while (node)
     {
-        if (node->timer.is_active && current_time >= node->timer.next_trigger)
+        // Safe check handling FreeRTOS 32-bit tick wrap-around using signed subtraction
+        if (node->timer.is_active && ((int32_t)(current_time - node->timer.next_trigger) >= 0))
         {
-            // Call the timer callback
             if (node->timer.callback)
             {
+                // Temporarily release mutex during callback execution to prevent deadlocks if callback alters timers
+                xSemaphoreGive(timer_mutex);
                 node->timer.callback(node->timer.args);
+                xSemaphoreTake(timer_mutex, portMAX_DELAY);
             }
 
-            if (node->timer.is_periodic)
+            if (node->timer.is_active) // Ensure it wasn't deleted or stopped inside the callback
             {
-                node->timer.next_trigger = current_time + pdMS_TO_TICKS(node->timer.interval_ms);
-            }
-            else
-            {
-                node->timer.is_active = false;
+                if (node->timer.is_periodic)
+                {
+                    node->timer.next_trigger = current_time + pdMS_TO_TICKS(node->timer.interval_ms);
+                }
+                else
+                {
+                    node->timer.is_active = false;
+                }
             }
         }
         node = node->next;

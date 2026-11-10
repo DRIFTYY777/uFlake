@@ -40,7 +40,6 @@ uflake_result_t uflake_mutex_lock(uflake_mutex_t *mutex, uint32_t timeout_ms)
     if (!mutex || !mutex->handle)
         return UFLAKE_ERROR_INVALID_PARAM;
 
-    //  Cannot lock mutex from ISR
     if (uflake_kernel_is_in_isr())
     {
         ESP_LOGE(TAG, "FATAL: Attempted to lock mutex from ISR!");
@@ -48,8 +47,6 @@ uflake_result_t uflake_mutex_lock(uflake_mutex_t *mutex, uint32_t timeout_ms)
     }
 
     TickType_t timeout_ticks = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-
-    //  Store lock attempt time for deadlock detection
     uint32_t lock_start = xTaskGetTickCount();
 
     if (xSemaphoreTake(mutex->handle, timeout_ticks) == pdTRUE)
@@ -57,7 +54,6 @@ uflake_result_t uflake_mutex_lock(uflake_mutex_t *mutex, uint32_t timeout_ms)
         mutex->lock_count++;
         mutex->owner_pid = uflake_process_get_current() ? uflake_process_get_current()->pid : 0;
 
-        //  Warn if lock took too long
         uint32_t lock_duration = xTaskGetTickCount() - lock_start;
         if (lock_duration > pdMS_TO_TICKS(100))
         {
@@ -79,6 +75,10 @@ uflake_result_t uflake_mutex_unlock(uflake_mutex_t *mutex)
     if (mutex->lock_count > 0)
     {
         mutex->lock_count--;
+        if (mutex->lock_count == 0)
+        {
+            mutex->owner_pid = 0; // Fix: Clear owner PID when fully unlocked
+        }
     }
 
     if (xSemaphoreGive(mutex->handle) == pdTRUE)
@@ -152,7 +152,6 @@ uflake_result_t uflake_semaphore_give(uflake_semaphore_t *semaphore)
     if (!semaphore || !semaphore->handle)
         return UFLAKE_ERROR_INVALID_PARAM;
 
-    //  ISR-SAFE: Auto-detect context
     if (uflake_kernel_is_in_isr())
     {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -169,7 +168,6 @@ uflake_result_t uflake_semaphore_give(uflake_semaphore_t *semaphore)
         return UFLAKE_ERROR;
     }
 
-    // Normal context
     if (xSemaphoreGive(semaphore->handle) == pdTRUE)
     {
         if (semaphore->current_count < semaphore->max_count)
@@ -196,7 +194,6 @@ uflake_result_t uflake_semaphore_destroy(uflake_semaphore_t *semaphore)
     return UFLAKE_OK;
 }
 
-// Generic FreeRTOS wrapper functions
 uflake_result_t uflake_semaphore_take_handle(SemaphoreHandle_t handle, uint32_t timeout_ms)
 {
     if (!handle)
@@ -217,7 +214,6 @@ uflake_result_t uflake_semaphore_give_handle(SemaphoreHandle_t handle)
     if (!handle)
         return UFLAKE_ERROR_INVALID_PARAM;
 
-    // ISR-SAFE: Auto-detect context
     if (uflake_kernel_is_in_isr())
     {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -229,7 +225,6 @@ uflake_result_t uflake_semaphore_give_handle(SemaphoreHandle_t handle)
         return UFLAKE_ERROR;
     }
 
-    // Normal context
     if (xSemaphoreGive(handle) == pdTRUE)
     {
         return UFLAKE_OK;
@@ -243,7 +238,6 @@ uflake_result_t uflake_mutex_take_handle(SemaphoreHandle_t handle, uint32_t time
     if (!handle)
         return UFLAKE_ERROR_INVALID_PARAM;
 
-    // Cannot use mutex from ISR
     if (uflake_kernel_is_in_isr())
     {
         ESP_LOGE(TAG, "FATAL: Attempted to take mutex from ISR!");
@@ -265,7 +259,6 @@ uflake_result_t uflake_mutex_give_handle(SemaphoreHandle_t handle)
     if (!handle)
         return UFLAKE_ERROR_INVALID_PARAM;
 
-    // Cannot use mutex from ISR
     if (uflake_kernel_is_in_isr())
     {
         ESP_LOGE(TAG, "FATAL: Attempted to give mutex from ISR!");

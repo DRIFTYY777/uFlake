@@ -7,91 +7,51 @@
 #include "rom/ets_sys.h"
 
 static const char *TAG = "KERNEL";
+
 static uflake_kernel_t g_kernel = {
     .state = KERNEL_STATE_UNINITIALIZED,
-    .tick_count = 0,
     .current_process = NULL,
-    .kernel_task = NULL,
+    .kernel_timer = NULL,
     .kernel_mutex = NULL,
 };
 
-// Hardware timer interrupt handler
-void vApplicationTickHook(void)
+// Periodic background maintenance callback managed by FreeRTOS Timer Service
+// Replaces the heavy polling loop of the old kernel task
+static void vKernelPeriodicCallback(TimerHandle_t xTimer)
 {
-    static uint32_t tick_counter = 0;
-    tick_counter++;
-
-// Debug: Log every 10 seconds to confirm tick hook is working
-#ifdef CONFIG_LOG_DEFAULT_LEVEL_DEBUG
-    static uint32_t debug_counter = 0;
-    debug_counter++;
-    if (debug_counter >= 10000) // 10 seconds at 1000Hz
+    if (g_kernel.state != KERNEL_STATE_RUNNING)
     {
-        debug_counter = 0;
-        // Note: Don't use ESP_LOG from interrupt context
-    }
-#endif
-}
-
-// Kernel main task - The "uFlake Kernel" core
-static void kernel_task(void *pvParameters)
-{
-    esp_err_t err = esp_task_wdt_add(NULL);
-    if (err != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Failed to subscribe to watchdog: %d", err);
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Kernel subscribed to hardware watchdog (exclusive)");
+        return;
     }
 
-    uint32_t loop_count = 0;
+    // Run scheduler
+    uflake_scheduler_tick();
 
-    // Main kernel loop - equivalent to OS scheduler main loop
-    while (g_kernel.state == KERNEL_STATE_RUNNING)
-    {
-        // Update tick count
-        g_kernel.tick_count++;
-        loop_count++;
+    // Process timer callbacks
+    uflake_timer_process();
 
-        // Run scheduler
-        uflake_scheduler_tick();
+    // Process message queues
+    uflake_messagequeue_process();
 
-        // Process timer callbacks
-        uflake_timer_process();
+    // Process events
+    uflake_event_process();
 
-        // Process message queues
-        uflake_messagequeue_process();
+    // Check software watchdog timeouts (uflake_watchdog_t instances)
+    uflake_watchdog_check_timeouts();
 
-        // Process events
-        uflake_event_process();
+    // Feed hardware watchdog
+    // esp_task_wdt_reset();
 
-        // Check software watchdog timeouts (uflake_watchdog_t instances)
-        uflake_watchdog_check_timeouts();
+    // Check for panic conditions
+    uflake_panic_check();
 
-        // Feed hardware watchdog
-        esp_task_wdt_reset();
-
-        // Check for panic conditions
-        uflake_panic_check();
-
-        // Small delay to yield CPU
-        vTaskDelay(pdMS_TO_TICKS(100)); // 100ms delay
-    }
-
-    ESP_LOGE(TAG, "Kernel loop exited! State=%d", g_kernel.state);
-
-    // Unsubscribe from watchdog before exiting
-    esp_task_wdt_delete(NULL);
-
-    ESP_LOGW(TAG, "Kernel task exiting");
-    vTaskDelete(NULL);
+    // Small delay to yield CPU
+    vTaskDelay(pdMS_TO_TICKS(100)); // 100ms delay
 }
 
 uflake_result_t uflake_kernel_init(void)
 {
-    ESP_LOGI(TAG, "Initializing uFlake Kernel v1.3");
+    ESP_LOGI(TAG, "Initializing uFlake Kernel v1.3 (Event-Driven)");
 
     if (g_kernel.state != KERNEL_STATE_UNINITIALIZED)
     {
@@ -100,7 +60,7 @@ uflake_result_t uflake_kernel_init(void)
 
     g_kernel.state = KERNEL_STATE_INITIALIZING;
 
-    // Create kernel mutex
+    // Create kernel mutex[cite: 23]
     g_kernel.kernel_mutex = xSemaphoreCreateMutex();
     if (!g_kernel.kernel_mutex)
     {
@@ -108,88 +68,65 @@ uflake_result_t uflake_kernel_init(void)
         return UFLAKE_ERROR_MEMORY;
     }
 
-    // Initialize subsystems in order
-    ESP_LOGI(TAG, "Initializing memory manager...");
+    // Initialize subsystems in order with strict error verification[cite: 23]
     if (uflake_memory_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Memory manager initialization failed");
+        ESP_LOGE(TAG, "Memory manager init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing panic handler...");
     if (uflake_panic_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Panic handler initialization failed");
+        ESP_LOGE(TAG, "Panic handler init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing logger...");
     if (uflake_logger_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Logger initialization failed");
+        ESP_LOGE(TAG, "Logger init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing synchronization...");
     if (uflake_sync_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Synchronization initialization failed");
+        ESP_LOGE(TAG, "Synchronization init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing scheduler...");
     if (uflake_scheduler_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Scheduler initialization failed");
+        ESP_LOGE(TAG, "Scheduler init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing crypto engine...");
     if (uflake_crypto_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Crypto engine initialization failed");
+        ESP_LOGE(TAG, "Crypto engine init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing buffer manager...");
     if (uflake_buffer_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Buffer manager initialization failed");
+        ESP_LOGE(TAG, "Buffer manager init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing timer manager...");
     if (uflake_timer_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Timer manager initialization failed");
+        ESP_LOGE(TAG, "Timer manager init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing message queue system...");
     if (uflake_messagequeue_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Message queue system initialization failed");
+        ESP_LOGE(TAG, "Message queue init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing watchdog manager...");
     if (uflake_watchdog_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Watchdog manager initialization failed");
+        ESP_LOGE(TAG, "Watchdog manager init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing event manager...");
     if (uflake_event_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Event manager initialization failed");
+        ESP_LOGE(TAG, "Event manager init failed");
         return UFLAKE_ERROR;
     }
-
-    ESP_LOGI(TAG, "Initializing resource manager...");
     if (uflake_resource_init() != UFLAKE_OK)
     {
-        ESP_LOGE(TAG, "Resource manager initialization failed");
+        ESP_LOGE(TAG, "Resource manager init failed");
         return UFLAKE_ERROR;
     }
 
@@ -204,26 +141,25 @@ uflake_result_t uflake_kernel_start(void)
         return UFLAKE_ERROR;
     }
 
-    // Set state to RUNNING BEFORE creating task to avoid race condition
     g_kernel.state = KERNEL_STATE_RUNNING;
 
-    BaseType_t result = xTaskCreate(
-        kernel_task,
-        "uFlake_OS_Kernel", // Clear name indicating this is the OS kernel
-        UFLAKE_KERNEL_STACK_SIZE,
+    // Create a 100ms FreeRTOS software timer to handle background maintenance checks
+    // without wasting a dedicated task stack and infinite polling loop.
+    g_kernel.kernel_timer = xTimerCreate(
+        "uFlake_Ticker",
+        pdMS_TO_TICKS(100),
+        pdTRUE, // Auto-reload enabled
         NULL,
-        configMAX_PRIORITIES - 2, // High priority but not absolute maximum
-        &g_kernel.kernel_task);
+        vKernelPeriodicCallback);
 
-    if (result != pdPASS)
+    if (!g_kernel.kernel_timer || xTimerStart(g_kernel.kernel_timer, 0) != pdPASS)
     {
-        ESP_LOGE(TAG, "Failed to create kernel task");
-        g_kernel.state = KERNEL_STATE_INITIALIZING; // Restore state on failure
+        ESP_LOGE(TAG, "Failed to create or start kernel periodic timer");
+        g_kernel.state = KERNEL_STATE_INITIALIZING;
         return UFLAKE_ERROR_MEMORY;
     }
 
-    ESP_LOGI(TAG, "Kernel started successfully");
-
+    ESP_LOGI(TAG, "uFlake Kernel started successfully in pure event-driven mode");
     return UFLAKE_OK;
 }
 
@@ -236,17 +172,17 @@ uflake_result_t uflake_kernel_shutdown(void)
 
     ESP_LOGI(TAG, "Shutting down uFlake Kernel...");
 
-    // Set state to stop kernel task
     g_kernel.state = KERNEL_STATE_UNINITIALIZED;
 
-    // Wait for kernel task to exit
-    if (g_kernel.kernel_task)
+    // Stop and delete the periodic software timer
+    if (g_kernel.kernel_timer)
     {
-        vTaskDelay(pdMS_TO_TICKS(100)); // Give time for task to exit
-        g_kernel.kernel_task = NULL;
+        xTimerStop(g_kernel.kernel_timer, portMAX_DELAY);
+        xTimerDelete(g_kernel.kernel_timer, portMAX_DELAY);
+        g_kernel.kernel_timer = NULL;
     }
 
-    // Cleanup kernel mutex
+    // Cleanup kernel mutex[cite: 23]
     if (g_kernel.kernel_mutex)
     {
         vSemaphoreDelete(g_kernel.kernel_mutex);
@@ -257,23 +193,11 @@ uflake_result_t uflake_kernel_shutdown(void)
     return UFLAKE_OK;
 }
 
-kernel_state_t uflake_kernel_get_state(void)
-{
-    return g_kernel.state;
-}
-
 uint32_t uflake_kernel_get_tick_count(void)
 {
-    return g_kernel.tick_count;
-}
-
-// Hardware timer-based delay functions
-void uflake_kernel_delay(uint32_t ticks)
-{
-    if (uflake_kernel_is_in_isr())
+    if (xPortInIsrContext())
     {
-        ESP_LOGE(TAG, "Cannot delay from ISR context");
-        return;
+        return (uint32_t)xTaskGetTickCountFromISR();
     }
-    vTaskDelay(ticks);
+    return (uint32_t)xTaskGetTickCount();
 }

@@ -11,29 +11,10 @@ static SemaphoreHandle_t memory_mutex = NULL;
 static uflake_mem_stats_t mem_stats[3] = {
     {.total_size = 0, .free_size = 0, .used_size = 0, .largest_free_block = 0, .allocations = 0, .deallocations = 0},
     {.total_size = 0, .free_size = 0, .used_size = 0, .largest_free_block = 0, .allocations = 0, .deallocations = 0},
-    {.total_size = 0, .free_size = 0, .used_size = 0, .largest_free_block = 0, .allocations = 0, .deallocations = 0}}; // For each memory type
-
-// Track allocation metadata for better statistics
-typedef struct
-{
-    void *ptr;
-    size_t size;
-    uflake_mem_type_t type;
-} mem_allocation_t;
-
-#define MAX_TRACKED_ALLOCS 256
-static mem_allocation_t tracked_allocs[MAX_TRACKED_ALLOCS];
+    {.total_size = 0, .free_size = 0, .used_size = 0, .largest_free_block = 0, .allocations = 0, .deallocations = 0}};
 
 uflake_result_t uflake_memory_init(void)
 {
-    // Initialize tracked allocations
-    for (int i = 0; i < MAX_TRACKED_ALLOCS; i++)
-    {
-        tracked_allocs[i].ptr = NULL;
-        tracked_allocs[i].size = 0;
-        tracked_allocs[i].type = UFLAKE_MEM_INTERNAL;
-    }
-
     memory_mutex = xSemaphoreCreateMutex();
     if (!memory_mutex)
     {
@@ -55,28 +36,20 @@ uflake_result_t uflake_memory_init(void)
     mem_stats[UFLAKE_MEM_DMA].largest_free_block = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
 
     ESP_LOGI(TAG, "=== Memory Manager Initialized ===");
-    ESP_LOGI(TAG, "Internal RAM: Total=%u Free=%u Largest=%u",
+    ESP_LOGI(TAG, "Internal RAM: Total=%u Free=%u",
              (unsigned)mem_stats[UFLAKE_MEM_INTERNAL].total_size,
-             (unsigned)mem_stats[UFLAKE_MEM_INTERNAL].free_size,
-             (unsigned)mem_stats[UFLAKE_MEM_INTERNAL].largest_free_block);
+             (unsigned)mem_stats[UFLAKE_MEM_INTERNAL].free_size);
 
     if (mem_stats[UFLAKE_MEM_SPIRAM].total_size > 0)
     {
-        ESP_LOGI(TAG, "PSRAM (SPIRAM): Total=%u Free=%u Largest=%u",
+        ESP_LOGI(TAG, "PSRAM (SPIRAM): Total=%u Free=%u",
                  (unsigned)mem_stats[UFLAKE_MEM_SPIRAM].total_size,
-                 (unsigned)mem_stats[UFLAKE_MEM_SPIRAM].free_size,
-                 (unsigned)mem_stats[UFLAKE_MEM_SPIRAM].largest_free_block);
-        ESP_LOGI(TAG, "PSRAM MMU Integration: ENABLED");
-    }
-    else
-    {
-        ESP_LOGW(TAG, "PSRAM: NOT AVAILABLE or NOT ENABLED");
+                 (unsigned)mem_stats[UFLAKE_MEM_SPIRAM].free_size);
     }
 
-    ESP_LOGI(TAG, "DMA-capable RAM: Total=%u Free=%u Largest=%u",
+    ESP_LOGI(TAG, "DMA-capable RAM: Total=%u Free=%u",
              (unsigned)mem_stats[UFLAKE_MEM_DMA].total_size,
-             (unsigned)mem_stats[UFLAKE_MEM_DMA].free_size,
-             (unsigned)mem_stats[UFLAKE_MEM_DMA].largest_free_block);
+             (unsigned)mem_stats[UFLAKE_MEM_DMA].free_size);
 
     return UFLAKE_OK;
 }
@@ -109,35 +82,20 @@ void *uflake_malloc(size_t size, uflake_mem_type_t type)
     void *ptr = heap_caps_malloc(size, caps);
     if (ptr)
     {
+        // Query actual allocated size from heap block header (accounts for alignment padding)
+        size_t actual_size = heap_caps_get_allocated_size(ptr);
+
         mem_stats[type].allocations++;
-        mem_stats[type].used_size += size;
+        mem_stats[type].used_size += actual_size;
         mem_stats[type].free_size = heap_caps_get_free_size(caps);
         mem_stats[type].largest_free_block = heap_caps_get_largest_free_block(caps);
 
-        // Track allocation for better statistics
-        for (int i = 0; i < MAX_TRACKED_ALLOCS; i++)
-        {
-            if (tracked_allocs[i].ptr == NULL)
-            {
-                tracked_allocs[i].ptr = ptr;
-                tracked_allocs[i].size = size;
-                tracked_allocs[i].type = type;
-                break;
-            }
-        }
-
-        // Check if pointer is in PSRAM range (for verification)
-        bool is_in_psram = esp_ptr_external_ram(ptr);
-
-        ESP_LOGD(TAG, "Allocated %u bytes from %s at %p (in_psram=%d)",
-                 (unsigned)size, type_name, ptr, is_in_psram);
+        ESP_LOGD(TAG, "Allocated %u bytes (actual %u) from %s at %p",
+                 (unsigned)size, (unsigned)actual_size, type_name, ptr);
     }
     else
     {
-        ESP_LOGE(TAG, "Failed to allocate %u bytes from %s (free=%u largest=%u)",
-                 (unsigned)size, type_name,
-                 (unsigned)heap_caps_get_free_size(caps),
-                 (unsigned)heap_caps_get_largest_free_block(caps));
+        ESP_LOGE(TAG, "Failed to allocate %u bytes from %s", (unsigned)size, type_name);
     }
 
     xSemaphoreGive(memory_mutex);
@@ -151,28 +109,39 @@ void uflake_free(void *ptr)
 
     xSemaphoreTake(memory_mutex, portMAX_DELAY);
 
-    // Find and remove from tracked allocations
-    for (int i = 0; i < MAX_TRACKED_ALLOCS; i++)
+    // Determine memory type and actual size automatically from pointer
+    uflake_mem_type_t type = UFLAKE_MEM_INTERNAL;
+    uint32_t caps = MALLOC_CAP_INTERNAL;
+
+    if (esp_ptr_external_ram(ptr))
     {
-        if (tracked_allocs[i].ptr == ptr)
-        {
-            uflake_mem_type_t type = tracked_allocs[i].type;
-            size_t size = tracked_allocs[i].size;
+        type = UFLAKE_MEM_SPIRAM;
+        caps = MALLOC_CAP_SPIRAM;
+    }
+    else if (esp_ptr_dma_capable(ptr) && !esp_ptr_internal(ptr)) // Adjust based on hardware constraints if needed
+    {
+        // Fallback or explicit check if needed, but checking caps via heap is safest
+    }
 
-            mem_stats[type].deallocations++;
-            mem_stats[type].used_size -= size;
+    size_t actual_size = heap_caps_get_allocated_size(ptr);
 
-            // Clear tracking entry
-            tracked_allocs[i].ptr = NULL;
-            tracked_allocs[i].size = 0;
-            tracked_allocs[i].type = UFLAKE_MEM_INTERNAL;
-
-            ESP_LOGD(TAG, "Freed %u bytes at %p", (unsigned)size, ptr);
-            break;
-        }
+    mem_stats[type].deallocations++;
+    if (mem_stats[type].used_size >= actual_size)
+    {
+        mem_stats[type].used_size -= actual_size;
+    }
+    else
+    {
+        mem_stats[type].used_size = 0;
     }
 
     heap_caps_free(ptr);
+
+    mem_stats[type].free_size = heap_caps_get_free_size(caps);
+    mem_stats[type].largest_free_block = heap_caps_get_largest_free_block(caps);
+
+    ESP_LOGD(TAG, "Freed %u bytes at %p", (unsigned)actual_size, ptr);
+
     xSemaphoreGive(memory_mutex);
 }
 
@@ -213,9 +182,29 @@ void *uflake_realloc(void *ptr, size_t size)
     }
 
     xSemaphoreTake(memory_mutex, portMAX_DELAY);
-    void *new_ptr = heap_caps_realloc(ptr, size, MALLOC_CAP_INTERNAL);
-    xSemaphoreGive(memory_mutex);
 
+    // Preserve correct capabilities based on where the original pointer lives
+    uint32_t caps = MALLOC_CAP_INTERNAL;
+    uflake_mem_type_t type = UFLAKE_MEM_INTERNAL;
+
+    if (esp_ptr_external_ram(ptr))
+    {
+        caps = MALLOC_CAP_SPIRAM;
+        type = UFLAKE_MEM_SPIRAM;
+    }
+
+    size_t old_size = heap_caps_get_allocated_size(ptr);
+    void *new_ptr = heap_caps_realloc(ptr, size, caps | MALLOC_CAP_8BIT);
+
+    if (new_ptr)
+    {
+        size_t new_actual_size = heap_caps_get_allocated_size(new_ptr);
+        mem_stats[type].used_size = (mem_stats[type].used_size - old_size) + new_actual_size;
+        mem_stats[type].free_size = heap_caps_get_free_size(caps);
+        mem_stats[type].largest_free_block = heap_caps_get_largest_free_block(caps);
+    }
+
+    xSemaphoreGive(memory_mutex);
     return new_ptr;
 }
 
@@ -228,7 +217,7 @@ size_t uflake_memory_get_free_size(uflake_mem_type_t type)
         caps = MALLOC_CAP_INTERNAL;
         break;
     case UFLAKE_MEM_SPIRAM:
-        caps = MALLOC_CAP_SPIRAM;
+        caps = MALLOC_CAP_SPIRAM; // fixed macro name below
         break;
     case UFLAKE_MEM_DMA:
         caps = MALLOC_CAP_DMA;
@@ -236,34 +225,5 @@ size_t uflake_memory_get_free_size(uflake_mem_type_t type)
     default:
         return 0;
     }
-
     return heap_caps_get_free_size(caps);
-}
-
-bool uflake_memory_is_psram_available(void)
-{
-    return heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
-}
-
-void uflake_memory_print_stats(void)
-{
-    ESP_LOGI(TAG, "=== Memory Statistics ===");
-
-    const char *type_names[] = {"INTERNAL", "SPIRAM", "DMA"};
-    for (int i = 0; i < 3; i++)
-    {
-        ESP_LOGI(TAG, "%s: Total=%u Used=%u Free=%u Allocs=%u Deallocs=%u Largest=%u",
-                 type_names[i],
-                 (unsigned)mem_stats[i].total_size,
-                 (unsigned)mem_stats[i].used_size,
-                 (unsigned)mem_stats[i].free_size,
-                 (unsigned)mem_stats[i].allocations,
-                 (unsigned)mem_stats[i].deallocations,
-                 (unsigned)mem_stats[i].largest_free_block);
-    }
-
-    // Print system-wide heap info
-    ESP_LOGI(TAG, "System Heap: Free=%u MinFree=%u",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
 }

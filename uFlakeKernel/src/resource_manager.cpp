@@ -4,7 +4,6 @@
 
 static const char *TAG = "RESOURCE_MGR";
 
-//  Add proper node structure
 typedef struct resource_node_t
 {
     uflake_resource_t resource;
@@ -36,7 +35,6 @@ uflake_result_t uflake_resource_register(const char *name, resource_type_t type,
 
     xSemaphoreTake(resource_mutex, portMAX_DELAY);
 
-    //  Allocate node properly
     resource_node_t *node = (resource_node_t *)uflake_malloc(sizeof(resource_node_t), UFLAKE_MEM_INTERNAL);
     if (!node)
     {
@@ -57,7 +55,6 @@ uflake_result_t uflake_resource_register(const char *name, resource_type_t type,
     uflake_process_t *current_process = uflake_process_get_current();
     node->resource.owner_pid = current_process ? current_process->pid : 0;
 
-    //  Insert into linked list
     node->next = resource_list;
     resource_list = node;
 
@@ -73,13 +70,11 @@ uflake_result_t uflake_resource_acquire(uint32_t resource_id, uint32_t requestin
 {
     xSemaphoreTake(resource_mutex, portMAX_DELAY);
 
-    //  Search linked list
     resource_node_t *current = resource_list;
     while (current)
     {
         if (current->resource.resource_id == resource_id)
         {
-            // Check if shareable or not already owned
             if (!current->resource.is_shareable && current->resource.ref_count > 0 &&
                 current->resource.owner_pid != requesting_pid)
             {
@@ -105,12 +100,19 @@ uflake_result_t uflake_resource_release(uint32_t resource_id, uint32_t releasing
 {
     xSemaphoreTake(resource_mutex, portMAX_DELAY);
 
-    //  Search and update
     resource_node_t *current = resource_list;
     while (current)
     {
         if (current->resource.resource_id == resource_id)
         {
+            // Verify ownership or valid reference context before decrementing
+            if (current->resource.owner_pid != releasing_pid && !current->resource.is_shareable)
+            {
+                xSemaphoreGive(resource_mutex);
+                ESP_LOGW(TAG, "Unauthorized release attempt for resource %d by PID %d", (int)resource_id, (int)releasing_pid);
+                return UFLAKE_ERROR;
+            }
+
             if (current->resource.ref_count > 0)
             {
                 current->resource.ref_count--;
@@ -135,7 +137,6 @@ uflake_result_t uflake_resource_find_by_name(const char *name, uint32_t *resourc
 
     xSemaphoreTake(resource_mutex, portMAX_DELAY);
 
-    //  Search by name
     resource_node_t *current = resource_list;
     while (current)
     {
@@ -158,7 +159,6 @@ uflake_result_t uflake_resource_cleanup_for_process(uint32_t pid)
 
     ESP_LOGI(TAG, "Cleaning up resources for PID: %d", (int)pid);
 
-    //  Iterate and cleanup owned resources
     resource_node_t *prev = NULL;
     resource_node_t *current = resource_list;
     uint32_t cleaned_count = 0;
@@ -169,7 +169,6 @@ uflake_result_t uflake_resource_cleanup_for_process(uint32_t pid)
 
         if (current->resource.owner_pid == pid)
         {
-            // Remove from list
             if (prev)
             {
                 prev->next = next;
@@ -177,6 +176,12 @@ uflake_result_t uflake_resource_cleanup_for_process(uint32_t pid)
             else
             {
                 resource_list = next;
+            }
+
+            // Fix: Free the underlying resource payload safely based on type if dynamically allocated
+            if (current->resource.type == RESOURCE_TYPE_MEMORY_REGION && current->resource.resource_ptr)
+            {
+                uflake_free(current->resource.resource_ptr);
             }
 
             ESP_LOGD(TAG, "Cleaning up resource '%s' (ID: %d)",

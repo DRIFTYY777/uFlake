@@ -1,0 +1,225 @@
+/* Blink Example
+
+   This example code is in the Public Domain (or CC0 licensed, at your option.)
+
+   Unless required by applicable law or agreed to in writing, this
+   software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+   CONDITIONS OF ANY KIND, either express or implied.
+*/
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "sdkconfig.h"
+#include "esp_timer.h"
+
+#include "st7789.h"
+
+#include "myI2C/myI2C.h"
+#include "input/input.h"
+
+#include "lvgl.h"
+
+static const char *TAG = "GUI_MAIN";
+
+#define H_RES 320
+#define V_RES 240
+
+lv_display_t *disp = NULL;
+lv_indev_t *keypad_event = NULL;
+
+// initialize the LCD panel and return the handle
+esp_lcd_panel_handle_t init_lcd_panel(void)
+{
+    esp_lcd_panel_handle_t panel_handle = tembed_init_lcd_st7789(NULL, NULL);
+    return panel_handle;
+}
+
+static void my_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    // Retrieve the panel handle we attached to the display later on
+    esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t)lv_display_get_user_data(disp);
+
+    int offsetx1 = area->x1;
+    int offsetx2 = area->x2;
+    int offsety1 = area->y1;
+    int offsety2 = area->y2;
+
+    // Copy the rendered image to the display hardware
+    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, px_map);
+
+    lv_display_flush_ready(disp);
+}
+
+void lv_input_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    InputKey key;
+    input_get_key_event(&key);
+
+    // Map the InputKey to LVGL input data
+    switch (key)
+    {
+    case InputKeyUp:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_PREV;
+        break;
+    case InputKeyDown:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_NEXT;
+        break;
+    case InputKeyLeft:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_PREV;
+        break;
+    case InputKeyRight:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_NEXT;
+        break;
+    case InputKeyOk:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_ENTER;
+        break;
+    case InputKeyBack:
+        data->state = LV_INDEV_STATE_PRESSED;
+        data->key = LV_KEY_ESC;
+        break;
+    case InputKeyNone:
+    default:
+        data->state = LV_INDEV_STATE_RELEASED;
+        break;
+    };
+}
+
+static uint32_t my_tick_get_cb(void)
+{
+    return (esp_timer_get_time() / 1000);
+}
+
+static void lvgl_port_task(void *arg)
+{
+    while (1)
+    {
+        // Run LVGL tasks and get time until next required execution
+        uint32_t time_till_next = lv_timer_handler();
+        vTaskDelay(pdMS_TO_TICKS(time_till_next));
+    }
+}
+
+void lv(esp_lcd_panel_handle_t panel)
+{
+    lv_init();
+    lv_tick_set_cb(my_tick_get_cb);
+
+    disp = lv_display_create(H_RES, V_RES);
+    lv_display_set_user_data(disp, panel);
+    lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565_SWAPPED);
+    // rotate the display 90 degrees clockwise
+    // lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_180);
+
+    // Create an input device for LVGL
+    keypad_event = lv_indev_create();
+    lv_indev_set_type(keypad_event, LV_INDEV_TYPE_KEYPAD);
+    lv_indev_set_read_cb(keypad_event, lv_input_read_cb);
+
+    size_t draw_buffer_sz = (H_RES * V_RES / 10) * sizeof(uint16_t); // RGB565 = 2 bytes/pixel
+    void *buf1 = heap_caps_malloc(draw_buffer_sz, MALLOC_CAP_DMA);
+    void *buf2 = heap_caps_malloc(draw_buffer_sz, MALLOC_CAP_DMA); // 2nd buffer for parallel rendering/flushing
+
+    // Assign buffers and render mode (Partial rendering is standard for small MCUs)
+    lv_display_set_buffers(disp, buf1, buf2, draw_buffer_sz, LV_DISPLAY_RENDER_MODE_PARTIAL);
+
+    // Attach the flush callback
+    lv_display_set_flush_cb(disp, my_flush_cb);
+}
+
+// Event callback to log button actions
+static void btn_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *btn = lv_event_get_target(e);
+    const char *name = (const char *)lv_event_get_user_data(e);
+
+    if (code == LV_EVENT_CLICKED)
+    {
+        ESP_LOGI(TAG, "CLICKED: %s", name);
+
+        // Temporarily change button color on click feedback
+        lv_obj_set_style_bg_color(btn, lv_palette_main(LV_PALETTE_GREEN), 0);
+    }
+    else if (code == LV_EVENT_FOCUSED)
+    {
+        ESP_LOGI(TAG, "FOCUSED: %s", name);
+    }
+    else if (code == LV_EVENT_DEFOCUSED)
+    {
+        // Reset color when losing focus
+        lv_obj_set_style_bg_color(btn, lv_palette_main(LV_PALETTE_BLUE), 0);
+    }
+}
+
+void init_keypad_test_ui(void)
+{
+    // Create an input group (REQUIRED for keypads in LVGL)
+    lv_group_t *g = lv_group_create();
+    lv_indev_set_group(keypad_event, g);
+
+    // ---------------------------------------------------------
+    // B. Build UI Layout
+    // ---------------------------------------------------------
+    lv_obj_t *scr = lv_screen_active();
+
+    // Simple vertical flex container
+    lv_obj_t *cont = lv_obj_create(scr);
+    lv_obj_set_size(cont, 320, 240);
+    lv_obj_center(cont);
+    lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(cont, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    const char *btn_names[] = {"Button 1", "Button 2", "Button 3", "Button 4", "Button 5", "Button 6", "Button 7", "Button 8", "Button 9", "Button 10"};
+
+    for (int i = 0; i < 10; i++)
+    {
+        lv_obj_t *btn = lv_button_create(cont);
+        lv_obj_set_size(btn, 160, 40);
+
+        // Styling focused state (Visual indicator for keypad highlight)
+        lv_obj_set_style_outline_width(btn, 3, LV_STATE_FOCUSED);
+        lv_obj_set_style_outline_color(btn, lv_palette_main(LV_PALETTE_RED), LV_STATE_FOCUSED);
+
+        // Add label inside button
+        lv_obj_t *label = lv_label_create(btn);
+        lv_label_set_text(label, btn_names[i]);
+        lv_obj_center(label);
+
+        // Attach event listener
+        lv_obj_add_event_cb(btn, btn_event_cb, LV_EVENT_ALL, (void *)btn_names[i]);
+
+        // IMPORTANT: Add the button to the keypad group so it can be navigated!
+        lv_group_add_obj(g, btn);
+    }
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Starting GUI application...");
+
+    // i2c initialization
+    my_i2c_init();
+
+    // input initialization
+    input_init();
+
+    // Initialize GPIO for LED control
+    gpio_reset_pin(GPIO_NUM_3);
+    gpio_set_direction(GPIO_NUM_3, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_3, 1);
+
+    esp_lcd_panel_handle_t panel = init_lcd_panel();
+
+    lv(panel);
+
+    init_keypad_test_ui();
+
+    xTaskCreate(lvgl_port_task, "LVGL Task", 8192, NULL, 5, NULL);
+}

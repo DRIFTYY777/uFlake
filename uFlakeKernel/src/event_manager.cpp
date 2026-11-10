@@ -11,7 +11,7 @@ typedef struct subscription_node_t
 } subscription_node_t;
 
 static subscription_node_t *subscription_list = NULL;
-// static uflake_event_t *pending_events = NULL;
+
 static uint32_t next_subscription_id = 1;
 static SemaphoreHandle_t event_mutex = NULL;
 static QueueHandle_t event_queue = NULL;
@@ -139,37 +139,44 @@ uflake_result_t uflake_event_unsubscribe(uint32_t subscription_id)
     return UFLAKE_ERROR_NOT_FOUND;
 }
 
+// Collect matching callbacks safely under lock, but execute them outside the lock
+// to prevent deadlocks when callbacks modify subscriptions.
+#define MAX_DISPATCH_CALLBACKS 16
+
 void uflake_event_process(void)
 {
     uflake_event_t event;
 
-    // Process all pending events
     while (xQueueReceive(event_queue, &event, 0) == pdTRUE)
     {
         ESP_LOGD(TAG, "Processing event: %s", event.name);
 
-        // Use timeout to prevent deadlock
-        if (xSemaphoreTake(event_mutex, pdMS_TO_TICKS(10)) != pdTRUE)
-            continue;
-
-        subscription_node_t *current = subscription_list;
+        event_callback_t dispatch_list[MAX_DISPATCH_CALLBACKS];
         uint32_t callback_count = 0;
 
-        while (current)
+        if (xSemaphoreTake(event_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
         {
-            if (strcmp(current->subscription.event_name, event.name) == 0)
+            subscription_node_t *current = subscription_list;
+            while (current && callback_count < MAX_DISPATCH_CALLBACKS)
             {
-                // Call subscriber callback
-                if (current->subscription.callback)
+                if (strcmp(current->subscription.event_name, event.name) == 0)
                 {
-                    current->subscription.callback(&event);
-                    callback_count++;
+                    if (current->subscription.callback)
+                    {
+                        dispatch_list[callback_count++] = current->subscription.callback;
+                    }
                 }
+                current = current->next;
             }
-            current = current->next;
+            xSemaphoreGive(event_mutex);
         }
 
-        xSemaphoreGive(event_mutex);
+        // Execute callbacks safely without holding the global event manager mutex
+        for (uint32_t i = 0; i < callback_count; i++)
+        {
+            dispatch_list[i](&event);
+        }
+
         ESP_LOGD(TAG, "Event '%s' delivered to %d subscribers", event.name, (int)callback_count);
     }
 }

@@ -1,8 +1,11 @@
 #include "panic_handler.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "PANIC";
+
 static uflake_panic_info_t last_panic_info = {
     .reason = PANIC_REASON_UNKNOWN,
     .timestamp = 0,
@@ -10,6 +13,7 @@ static uflake_panic_info_t last_panic_info = {
     .task_name = {0},
     .stack_pointer = nullptr,
     .message = {0}};
+
 static bool panic_occurred = false;
 
 uflake_result_t uflake_panic_init(void)
@@ -20,13 +24,23 @@ uflake_result_t uflake_panic_init(void)
 
 void uflake_panic_trigger(panic_reason_t reason, const char *message)
 {
-    // Save panic information
+    // Detect if we are executing inside an Interrupt Service Routine (ISR)
+    bool in_isr = xPortInIsrContext();
+
+    // Safely capture execution context based on whether we are in an ISR or Task
     last_panic_info.reason = reason;
-    last_panic_info.timestamp = xTaskGetTickCount();
+    last_panic_info.timestamp = in_isr ? xTaskGetTickCountFromISR() : xTaskGetTickCount();
+
+    // It returns the handle of the task that was interrupted on the current core.
     last_panic_info.task_handle = (uint32_t)xTaskGetCurrentTaskHandle();
 
-    const char *task_name = pcTaskGetName(NULL);
-    strncpy(last_panic_info.task_name, task_name ? task_name : "unknown",
+    const char *task_name = NULL;
+    if (!in_isr)
+    {
+        task_name = pcTaskGetName(NULL);
+    }
+
+    strncpy(last_panic_info.task_name, task_name ? task_name : (in_isr ? "isr_context" : "unknown"),
             sizeof(last_panic_info.task_name) - 1);
 
     if (message)
@@ -49,32 +63,42 @@ void uflake_panic_trigger(panic_reason_t reason, const char *message)
     ESP_LOGE(TAG, "║ Message: %-51s ║", message ? message : "(none)");
     ESP_LOGE(TAG, "╚════════════════════════════════════════════════════════════╝");
 
-    // For severe panics, trigger a system restart
-    if (reason == PANIC_REASON_MEMORY_CORRUPTION ||
-        reason == PANIC_REASON_STACK_OVERFLOW)
+    // Handle system restart safely depending on context
+    if (!in_isr && (reason == PANIC_REASON_MEMORY_CORRUPTION ||
+                    reason == PANIC_REASON_STACK_OVERFLOW))
     {
         ESP_LOGE(TAG, "Critical panic - system will restart in 3 seconds...");
         vTaskDelay(pdMS_TO_TICKS(3000));
+        esp_restart();
+    }
+    else if (in_isr && (reason == PANIC_REASON_MEMORY_CORRUPTION ||
+                        reason == PANIC_REASON_STACK_OVERFLOW))
+    {
+        // Immediate restart from ISR if critical (cannot block with vTaskDelay in ISR)
         esp_restart();
     }
 }
 
 void uflake_panic_check(void)
 {
-    // Check for various panic conditions
+    // Skip task stack checks if called inside an ISR context
+    if (xPortInIsrContext())
+    {
+        return;
+    }
 
-    // Check free heap
+    // Check free heap memory
     size_t free_heap = esp_get_free_heap_size();
     if (free_heap < 1024)
-    { // Less than 1KB free
+    {
         uflake_panic_trigger(PANIC_REASON_MEMORY_CORRUPTION, "Low memory");
     }
 
-    // Check stack overflow (simplified)
-    UBaseType_t stack_high_water = uxTaskGetStackHighWaterMark(NULL);
-    if (stack_high_water < 256)
-    { // Less than 256 bytes stack remaining
-        uflake_panic_trigger(PANIC_REASON_STACK_OVERFLOW, "Stack overflow detected");
+    // Check stack overflow: uxTaskGetStackHighWaterMark returns words (e.g., 256 words = 1024 bytes on 32-bit platforms)
+    UBaseType_t stack_high_water_words = uxTaskGetStackHighWaterMark(NULL);
+    if (stack_high_water_words < 256)
+    {
+        uflake_panic_trigger(PANIC_REASON_STACK_OVERFLOW, "Stack overflow detected (low watermark < 256 words)");
     }
 }
 

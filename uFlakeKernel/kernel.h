@@ -9,7 +9,7 @@ extern "C"
 {
 #endif
 
-//  Mark as defined BEFORE the typedef
+// Mark as defined BEFORE the typedef
 #define UFLAKE_RESULT_T_DEFINED
 
     // Kernel return codes (define BEFORE includes)
@@ -31,10 +31,11 @@ extern "C"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/timers.h"
 
 #include "esp_timer.h"
 
-//  Move subsystem includes AFTER forward declarations
+// Subsystem includes
 #include "memory_manager.h"
 #include "scheduler.h"
 #include "synchronization.h"
@@ -47,7 +48,6 @@ extern "C"
 #include "watchdog_manager.h"
 #include "event_manager.h"
 #include "resource_manager.h"
-#include "hw_auth.h"
 
 // Kernel configuration
 #define UFLAKE_MAX_PROCESSES 16
@@ -64,13 +64,12 @@ extern "C"
         KERNEL_STATE_PANIC
     } kernel_state_t;
 
-    // Kernel context structure
+    // Kernel context structure (replaced kernel_task with kernel_timer)
     typedef struct
     {
         kernel_state_t state;
-        uint32_t tick_count;
         uflake_process_t *current_process;
-        TaskHandle_t kernel_task;
+        TimerHandle_t kernel_timer;
         SemaphoreHandle_t kernel_mutex;
     } uflake_kernel_t;
 
@@ -78,13 +77,9 @@ extern "C"
     uflake_result_t uflake_kernel_init(void);
     uflake_result_t uflake_kernel_start(void);
     uflake_result_t uflake_kernel_shutdown(void);
-    kernel_state_t uflake_kernel_get_state(void);
     uint32_t uflake_kernel_get_tick_count(void);
 
-    // Kernel delay functions (hardware timer based)
-    void uflake_kernel_delay(uint32_t ticks);
-
-    // ISR context detection (CRITICAL for hardware interrupts)
+    // ISR context detection (CRITICAL for hardware interrupts)[cite: 24]
     static inline bool uflake_kernel_is_in_isr(void)
     {
         return xPortInIsrContext() != 0;

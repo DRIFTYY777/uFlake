@@ -1,0 +1,145 @@
+typedef struct
+{
+    lv_obj_t *container;  // Main battery body outline
+    lv_obj_t *bar;        // Fill bar inside
+    lv_obj_t *nub;        // Positive terminal nub on the right
+    lv_obj_t *charge_lbl; // Lightning charge symbol label
+} battery_widget_t;
+
+/**
+ * Creates a dynamic battery widget with a built-in charging indicator.
+ */
+battery_widget_t *battery_create(lv_obj_t *parent, int w, int h)
+{
+    battery_widget_t *batt = malloc(sizeof(battery_widget_t));
+    if (!batt)
+        return NULL;
+
+    // 1. Main Battery Body Container
+    batt->container = lv_obj_create(parent);
+    lv_obj_set_size(batt->container, w, h);
+    lv_obj_set_style_radius(batt->container, 4, 0); // Rounded corners
+    lv_obj_set_style_border_width(batt->container, 2, 0);
+    lv_obj_set_style_border_color(batt->container, lv_color_hex(0x94A3B8), 0); // Slate gray outline
+    lv_obj_set_style_bg_opa(batt->container, LV_OPA_TRANSP, 0);                // Hollow inside
+    lv_obj_set_style_pad_all(batt->container, 2, 0);                           // Padding
+    lv_obj_clear_flag(batt->container, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 2. Terminal Nub (right side)
+    batt->nub = lv_obj_create(parent);
+    lv_obj_set_size(batt->nub, 4, h / 2);
+    lv_obj_set_style_radius(batt->nub, 1, 0);
+    lv_obj_set_style_bg_color(batt->nub, lv_color_hex(0x94A3B8), 0);
+    lv_obj_set_style_bg_opa(batt->nub, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(batt->nub, 0, 0);
+    lv_obj_align_to(batt->nub, batt->container, LV_ALIGN_OUT_RIGHT_MID, 1, 0);
+    lv_obj_clear_flag(batt->nub, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 3. Inner Fill Bar (uses lv_bar)
+    batt->bar = lv_bar_create(batt->container);
+    lv_obj_set_size(batt->bar, LV_PCT(100), LV_PCT(100));
+    lv_obj_center(batt->bar);
+    lv_bar_set_range(batt->bar, 0, 100);
+    lv_bar_set_value(batt->bar, 0, LV_ANIM_OFF);
+
+    // Style the bar indicator
+    lv_obj_set_style_bg_color(batt->bar, lv_palette_main(LV_PALETTE_GREEN), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(batt->bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(batt->bar, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(batt->bar, LV_OPA_TRANSP, LV_PART_MAIN);
+
+    // 4. Charging Symbol Label (Lightning bolt)
+    batt->charge_lbl = lv_label_create(batt->container);
+    lv_label_set_text(batt->charge_lbl, LV_SYMBOL_CHARGE);
+    lv_obj_center(batt->charge_lbl);
+    lv_obj_set_style_text_color(batt->charge_lbl, lv_color_hex(0xFFD700), 0); // Gold/Yellow lightning
+    lv_obj_add_flag(batt->charge_lbl, LV_OBJ_FLAG_HIDDEN);                    // Hidden by default
+
+    return batt;
+}
+
+/**
+ * Updates the battery percentage and color dynamically.
+ */
+void battery_set_level(battery_widget_t *batt, int level)
+{
+    if (!batt)
+        return;
+
+    if (level < 0)
+        level = 0;
+    if (level > 100)
+        level = 100;
+
+    lv_bar_set_value(batt->bar, level, LV_ANIM_ON);
+
+    if (level <= 20)
+    {
+        lv_obj_set_style_bg_color(batt->bar, lv_palette_main(LV_PALETTE_RED), LV_PART_INDICATOR);
+    }
+    else if (level <= 40)
+    {
+        lv_obj_set_style_bg_color(batt->bar, lv_palette_main(LV_PALETTE_ORANGE), LV_PART_INDICATOR);
+    }
+    else
+    {
+        lv_obj_set_style_bg_color(batt->bar, lv_palette_main(LV_PALETTE_GREEN), LV_PART_INDICATOR);
+    }
+}
+
+/**
+ * Toggles the lightning bolt charging symbol on or off.
+ */
+void battery_set_charging(battery_widget_t *batt, bool charging)
+{
+    if (!batt)
+        return;
+
+    if (charging)
+    {
+        lv_obj_clear_flag(batt->charge_lbl, LV_OBJ_FLAG_HIDDEN); // Show lightning
+    }
+    else
+    {
+        lv_obj_add_flag(batt->charge_lbl, LV_OBJ_FLAG_HIDDEN); // Hide lightning
+    }
+}
+
+// Timer callback to simulate battery draining, charging, and percentage updates
+static void battery_test_timer_cb(lv_timer_t *timer)
+{
+    battery_widget_t *batt = (battery_widget_t *)lv_timer_get_user_data(timer);
+    static int level = 15;
+    static bool charging = true;
+
+    // Update level
+    level += 10;
+    if (level > 100)
+    {
+        level = 15;
+        charging = !charging; // Toggle charging state each cycle
+        battery_set_charging(batt, charging);
+    }
+
+    battery_set_level(batt, level);
+}
+
+void run_battery_test(void)
+{
+    // 1. Create test screen
+    lv_obj_t *scr = lv_obj_create(NULL);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_scr_load(scr);
+    lv_obj_set_size(scr, 320, 240);
+
+    // 2. Create the battery widget in the top-right corner
+    battery_widget_t *my_battery = battery_create(scr, 50, 20);
+    lv_obj_align(my_battery->container, LV_ALIGN_TOP_RIGHT, -10, 10);
+
+    // 3. Set initial test state
+    battery_set_level(my_battery, 15);
+    battery_set_charging(my_battery, true);
+
+    // 4. Register a timer to update every 1.5 seconds for visual testing
+    lv_timer_create(battery_test_timer_cb, 1500, my_battery);
+}
