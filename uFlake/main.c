@@ -12,18 +12,16 @@
 
 #include "lvgl.h"
 
-#include "app_manager.h"
-#include "kernel.h"
-
 #include "gui.h"
-
 #include "uHal.h"
+#include "kernel.h"
+#include "bootScreen.h"
+#include "app_manager.h"
 
 #include "sdcard.h"
 #include "st7789.h"
 #include "nrf24.h"
 
-#include "bootScreen.h"
 
 #include "tinyusb_default_config.h"
 

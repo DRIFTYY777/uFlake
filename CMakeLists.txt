@@ -17,7 +17,7 @@ set(EXTRA_COMPONENT_DIRS
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
-project(uGui)
+project(uFlake)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -48,14 +48,25 @@ endif()
 
 # Post-build: regenerate host_symbols.c from the linked firmware ELF.
 # Uses readelf (preferred) then falls back to ${CMAKE_NM}.
+# add_custom_command(
+#     TARGET ${CMAKE_PROJECT_NAME}.elf POST_BUILD
+#     COMMAND ${CMAKE_COMMAND} -E echo "Exporting OS symbols -> ${CUSTOM_SYMBOL_OUTPUT_DIR}/host_symbols.c"
+#     COMMAND python ${CMAKE_SOURCE_DIR}/scripts/export_symbols.py
+#             ${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.elf
+#             ${CMAKE_NM}
+#             ${CUSTOM_SYMBOL_OUTPUT_DIR}/host_symbols.c
+#     COMMENT "AppLoader: exporting host symbols"
+# )
+
 add_custom_command(
     TARGET ${CMAKE_PROJECT_NAME}.elf POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E echo "Exporting OS symbols -> ${CUSTOM_SYMBOL_OUTPUT_DIR}/host_symbols.c"
-    COMMAND python ${CMAKE_SOURCE_DIR}/scripts/export_symbols.py
-            ${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.elf
-            ${CMAKE_NM}
-            ${CUSTOM_SYMBOL_OUTPUT_DIR}/host_symbols.c
+    COMMAND ${CMAKE_COMMAND} -E echo "Exporting OS symbols to ${CUSTOM_SYMBOL_OUTPUT_DIR}/host_symbols.c"
+    COMMAND ${PYTHON} "${CMAKE_SOURCE_DIR}/scripts/export_symbols.py"
+            "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.elf"
+            "${CMAKE_NM}"
+            "${CUSTOM_SYMBOL_OUTPUT_DIR}/host_symbols.c"
     COMMENT "AppLoader: exporting host symbols"
+    VERBATIM
 )
 
 set(PROJECT_VER "1.0.0")

@@ -4,16 +4,16 @@
   "idf.openOcdConfigs": [
     "board/esp32s3-builtin.cfg"
   ],
-  "idf.portWin": "COM5",
-  "idf.currentSetup": "D:\\Software\\espIDF\\.espressif\\v5.5.3\\esp-idf",
+  "idf.portWin": "COM14",
+  "idf.currentSetup": "D:/Softwares/esp-idf/Espressif/frameworks/esp-idf-v5.5.1/",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3"
   },
-  "clangd.path": "C:\\Espressif\\tools\\esp-clang\\esp-19.1.2_20250312\\esp-clang\\bin\\clangd.exe",
+  "clangd.path": "D:\\Softwares\\esp-idf\\Espressif\\tools\\esp-clang\\esp-19.1.2_20250312\\esp-clang\\bin\\clangd.exe",
   "clangd.arguments": [
     "--background-index",
     "--query-driver=**",
-    "--compile-commands-dir=d:\\MCU\\EspIDF\\S3\\Debug uFlake\\AppLoader\\build"
+    "--compile-commands-dir=e:\\MCU\\vsCode\\ESP-IDF\\ESP32S3\\uFlake\\build"
   ],
   "idf.flashType": "UART",
   "idf.port": "COM5"
