@@ -254,7 +254,7 @@ static void msgbox_buttonless_event_cb(lv_event_t *e)
 // ============================================================================
 // PUBLIC API
 // ============================================================================
-lv_obj_t *message_box_show(lv_group_t *app_group,const char *title,const char *message,const char *btn1_text,const char *btn2_text,msgbox_result_cb_t cb,void *user_data)
+lv_obj_t *message_box_show(lv_group_t *app_group, const char *title, const char *message, const char *btn1_text, const char *btn2_text, msgbox_result_cb_t cb, void *user_data)
 {
     // Close any pre-existing modal first so groups never stack/leak
     if (s_active_ctx)
