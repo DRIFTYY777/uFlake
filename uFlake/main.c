@@ -22,7 +22,6 @@
 #include "st7789.h"
 #include "nrf24.h"
 
-
 #include "tinyusb_default_config.h"
 
 // initialize the LCD panel and return the handle
@@ -66,6 +65,8 @@ extern app_descriptor_t counter_app;
 extern app_descriptor_t app_testUI;
 extern app_descriptor_t input_service;
 extern app_descriptor_t files_app_desc;
+extern app_descriptor_t app_uart;
+extern app_descriptor_t app_i2c;
 
 void app_main(void)
 {
@@ -75,9 +76,9 @@ void app_main(void)
 
     unvs_init();
 
-    //const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
+    // const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
 
-    //tinyusb_driver_install(&tusb_cfg);
+    // tinyusb_driver_install(&tusb_cfg);
 
     /* Initialize the I2C bus */
     i2c_bus_manager_init(UI2C_PORT_0, GPIO_NUM_8, GPIO_NUM_9, UI2C_DEFAULT_FREQ_HZ);
@@ -110,11 +111,18 @@ void app_main(void)
     register_app(&app_testUI);     // Register the counter app as a subsequent app
     register_app(&input_service);  // Register the counter app as a subsequent app
     register_app(&files_app_desc); // Register the counter app as a subsequent app
+    register_app(&app_uart);       // Register the counter app as a subsequent app
+    register_app(&app_i2c);        // Register the counter app as a subsequent app
 
     vTaskDelay(pdMS_TO_TICKS(100)); // Delay to ensure apps are registered before loading
 
     load_app_by_name("App Launcher");  // Load the app launcher by name
     load_app_by_name("Input Service"); // Load the app Input by name
+
+    // init the uart
+    uflake_uart_handle_t uart_handle_t;
+    uflake_uart_config_t uart_config_t;
+    // uflake_uart_init(&uart_handle_t, &uart_config_t);
 
     lvgl_task(NULL); // Start the LVGL task
 }

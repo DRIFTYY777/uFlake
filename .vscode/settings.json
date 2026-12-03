@@ -5,7 +5,7 @@
     "board/esp32s3-builtin.cfg"
   ],
   "idf.portWin": "COM14",
-  "idf.currentSetup": "D:/Softwares/esp-idf/Espressif/frameworks/esp-idf-v5.5.1/",
+  "idf.currentSetup": "D:\\Software\\espIDF\\.espressif\\v5.5.3\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3"
   },
@@ -16,5 +16,5 @@
     "--compile-commands-dir=e:\\MCU\\vsCode\\ESP-IDF\\ESP32S3\\uFlake\\build"
   ],
   "idf.flashType": "UART",
-  "idf.port": "COM5"
+  "idf.port": "COM4"
 }

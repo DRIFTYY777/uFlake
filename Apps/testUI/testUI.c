@@ -45,28 +45,51 @@ static const SettingsItem settings_items[] = {
 
 };
 
-// Event callback for item interaction
+static void on_wdt_dialog_result(int btn_index, void *user_data)
+{
+    (void)user_data;
+    if (btn_index == 0)
+    {
+        ESP_LOGI(TAG, "Watchdog dialog: Retry clicked");
+    }
+    else if (btn_index == 1)
+    {
+        ESP_LOGI(TAG, "Watchdog dialog: Cancel clicked");
+    }
+    else
+    {
+        ESP_LOGI(TAG, "Watchdog dialog: Dismissed via Back");
+    }
+}
+
 static void settings_event_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_CLICKED)
+    {
+        return;
+    }
+
     lv_obj_t *btn = lv_event_get_target(e);
+    lv_group_t *active_group = lv_obj_get_group(btn);
     const char *name = (const char *)lv_event_get_user_data(e);
 
-    // execute the corresponding action based on the clicked button
-    if (code == LV_EVENT_CLICKED)
+    if (!name)
     {
-        ESP_LOGI(TAG, "Clicked setting: %s", name);
+        return;
+    }
 
-        if (strcmp(name, "test keybaord 1") == 0)
-        {
-            testkeyboard1(lv_obj_get_parent(btn), lv_group_get_default());
-        }
-    }
-    if (code == LV_EVENT_CLICKED && strcmp(name, "message box") == 0)
+    ESP_LOGI(TAG, "Clicked setting: %s", name);
+
+    if (strcmp(name, "test keybaord 1") == 0)
     {
-        message_box(lv_obj_get_parent(btn), lv_group_get_default(), "Message Box", "This is a test message box.");
+        testkeyboard1(lv_obj_get_parent(btn), active_group);
     }
-    if (code == LV_EVENT_CLICKED && strcmp(name, "Exit") == 0)
+    else if (strcmp(name, "message box") == 0)
+    {
+        message_box_show(active_group, "Watchdog Error", "Task watchdog timeout detected on Core 0.", "Retry", "Cancel", on_wdt_dialog_result, NULL);
+    }
+    else if (strcmp(name, "Exit") == 0)
     {
         ESP_LOGI(TAG, "Exiting Settings Screen...");
         exit_app();
